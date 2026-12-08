@@ -13,4 +13,18 @@
 <div class="card" style="margin-top:16px"><div class="card-header"><div><div class="card-title">Zertifikatsabdeckung der Websites</div><p class="muted">HTTPS im Apache-VHost allein garantiert noch kein gültiges Zertifikat für den Domainnamen.</p></div><span class="badge {{ 'ok' if problem_count == 0 else 'warning' }}">{{ problem_count }} prüfen</span></div><table><thead><tr><th>Website</th><th>Zertifikat</th><th>Prüfung</th><th></th></tr></thead><tbody>
 {% for s in sites %}<tr><td><strong>{{ s.host }}</strong></td><td>{{ s.cert_domain or '—' }}</td><td><span class="badge {{ 'ok' if s.tls_status == 'ok' else 'warning' if s.tls_status == 'warning' else 'error' }}">{{ s.tls_label }}</span>{% if s.tls_uncovered_hosts %}<div class="muted">Nicht abgedeckt: {{ s.tls_uncovered_hosts|join(', ') }}</div>{% endif %}</td><td><a class="btn btn-sm" href="/sites/{{ s.host }}">Details</a></td></tr>{% else %}<tr><td colspan="4">Keine Websites erkannt.</td></tr>{% endfor %}
 </tbody></table></div>
+<section class="card" id="cloudflare" style="margin-top:16px">
+<h2>Automatische Zertifikate mit Cloudflare</h2>
+<p>MeowHome verwendet die DNS-Prüfung für deine Zonen. Certbot übernimmt Ausstellung und Erneuerung. Für die DNS-Prüfung muss Port 80 von außen nicht erreichbar sein.</p>
+{% if request.query_params.get('configured') == '1' %}<p class="notice">Die Dienste haben die Konfiguration übernommen. Ausgestellte Zertifikate erscheinen oben. <a href="/container/meowhome_certbot/logs?lines=100">Certbot-Protokoll öffnen</a></p>{% endif %}
+<form method="post" action="/certificates/cloudflare" class="stack">
+<input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+<label>Alle von MeowHome verwalteten Cloudflare-Zonen <input name="zones" value="{{ zones }}" placeholder="example.org, example.net" required></label>
+<label>Zertifikatsumfang <select name="coverage"><option value="wildcard" {% if wildcard %}selected{% endif %}>Je Zone ein Zertifikat für die Zone und ihre direkten Subdomains</option><option value="hosts" {% if not wildcard %}selected{% endif %}>Ein Zertifikat für ausgewählte Hostnamen</option></select></label>
+<label>Hostnamen für die Einzelauswahl <input name="hosts" value="{{ hosts }}" placeholder="app.example.org, www.example.org"></label>
+<label>Kontaktadresse für Let's Encrypt <input type="email" name="email" value="{{ email }}" required></label>
+<label>Cloudflare-API-Token <input type="password" name="token" autocomplete="new-password" {% if token_saved %}placeholder="Gespeichert – leer lassen zum Beibehalten"{% else %}required{% endif %}></label>
+<label><input type="checkbox" name="ddns" value="true" {% if ddns_enabled %}checked{% endif %}> Auch DNS-Einträge über den MeowHome-Updater anpassen. Ohne eigene A-Record-Liste aktualisiert er die IP-Adresse der jeweiligen Zone.</label>
+<div><button class="btn btn-primary">Speichern und Zertifikatsautomatik starten</button></div></form>
+</section>
 {% endblock %}

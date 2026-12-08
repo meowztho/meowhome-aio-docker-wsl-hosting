@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header"><div><h1>Kundenverwaltung</h1><p class="muted">Kunden anlegen und Websites ihren Eigentümern zuordnen.</p></div><a class="btn" href="/">Dashboard</a></div>
+{% if overview.migration_required %}
+<section class="card"><h2>Kundenregister aktualisieren</h2><p>Vorhandene Kundendaten benötigen das aktuelle Registerformat.</p>
+<form method="post" action="/hosting/migrate"><input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}"><button class="btn">Register aktualisieren</button></form></section>
+{% else %}
+<section class="card"><h2>Projektgrenzen</h2>
+{% if overview.usage %}<p>Reserviert: {{ overview.usage.reserved_storage_mib }} MiB. Belegte Laufzeitplätze: {{ overview.usage.occupied_runtime_slots }}.</p>{% endif %}
+<form method="post" action="/hosting/capacity" class="toolbar">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+  <input type="hidden" name="previous_storage" value="{{ limits.get('MEOWHOME_CUSTOMER_STORAGE_BUDGET_MIB', '') }}">
+  <input type="hidden" name="previous_slots" value="{{ limits.get('MEOWHOME_CUSTOMER_RUNTIME_SLOTS', '') }}">
+  <label>Reservierbarer Kundenspeicher (MiB) <input name="storage_budget_mib" inputmode="numeric" pattern="[0-9]+" value="{{ limits.get('MEOWHOME_CUSTOMER_STORAGE_BUDGET_MIB', '') }}"></label>
+  <label>Gleichzeitige Laufzeitplätze <input name="runtime_slots" inputmode="numeric" pattern="[0-9]+" value="{{ limits.get('MEOWHOME_CUSTOMER_RUNTIME_SLOTS', '') }}"></label>
+  <button class="btn">Grenzen speichern</button>
+</form><p class="muted">Ein leeres Feld hebt die jeweilige Grenze auf. Änderungen gelten für neue Reservierungen und Starts.</p></section>
+<section class="card"><h2>Kunde anlegen</h2>
+{% if not overview.customers %}<p>Mit dem ersten Kunden legt MeowHome das Kundenregister an. Ab dann sperrt es das private Backup dieses Projekts. Eine Sicherung mit Kundenwiederherstellung steht noch aus. <a href="/backup">Vorher privates Backup erstellen</a></p>{% endif %}
+<form method="post" action="/hosting/customers" class="toolbar">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+  <input type="hidden" name="customer_id" value="{{ creation_key }}">
+  <label>Kundenname <input name="name" maxlength="120" required></label><button class="btn btn-primary">Kunden anlegen</button>
+</form><p class="muted">Neue Kunden sind zunächst gesperrt. Die Freischaltung erfolgt nach der Vorbereitung ihrer Dienste.</p></section>
+{% if overview.customers and not overview.domains_enabled %}
+<section class="card"><h2>Kundendomains einrichten</h2><p>MeowHome gleicht die Hostnamen mit den vorhandenen Websites und den Reservierungen aller Kunden ab.</p>
+<form action="/hosting/domains-enable" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}"><button class="btn">Domainreservierungen aktivieren</button></form></section>
+{% endif %}
+{% for customer in overview.customers|sort(attribute='display_name') %}
+<section class="card"><div class="card-header"><h2>{{ customer.display_name }}</h2><span class="badge">{{ 'Aktiv' if customer.status == 'active' else 'Gesperrt' }}</span></div>
+{% for site in overview.sites if site.customer_id == customer.id %}
+<form method="post" action="/hosting/site-domains" class="toolbar">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}"><input type="hidden" name="site_id" value="{{ site.id }}"><input type="hidden" name="revision" value="{{ site.revision }}">
+  <label>Hostnamen der Website <input name="hostnames" value="{{ site.hostnames|join(', ') }}" required></label>{% if overview.domains_enabled %}<button class="btn">Hostnamen speichern</button>{% endif %}
+</form>{% else %}<p class="muted">Noch keine Website zugeordnet.</p>{% endfor %}
+{% if overview.domains_enabled %}
+<form method="post" action="/hosting/sites" class="toolbar"><input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}"><input type="hidden" name="customer_id" value="{{ customer.id }}">
+<label>Neue Website mit Hostnamen <input name="hostnames" placeholder="example.org, www.example.org" required></label><button class="btn">Website reservieren</button></form>
+<p class="muted">Die Reservierung sichert die Hostnamen für diesen Kunden. Die Veröffentlichung erfordert die Einrichtung seiner Webdienste.</p>
+{% endif %}
+<div class="toolbar"><a href="/hosting/ftp-accounts?customer_id={{ customer.id }}">FTP-Zugänge verwalten</a>
+<a href="/hosting/customer-status?customer_id={{ customer.id }}">Status, Speicher und Sperre</a></div></section>
+{% endfor %}{% endif %}
+{% endblock %}

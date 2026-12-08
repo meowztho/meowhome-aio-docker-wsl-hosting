@@ -84,7 +84,7 @@ issue_dns_cloudflare() {
   [ "${PROVIDER}" = "cloudflare" ] || { echo "[certbot] DNS_PROVIDER='${PROVIDER}' ist nicht implementiert."; return 1; }
   [ -n "${CLOUDFLARE_API_TOKEN:-}" ] || { echo "[certbot] CLOUDFLARE_API_TOKEN fehlt"; return 1; }
   CF_INI="/tmp/cf.ini"
-  printf 'dns_cloudflare_api_token = %s\n' "${CLOUDFLARE_API_TOKEN}" > "${CF_INI}"
+  (umask 077; printf 'dns_cloudflare_api_token = %s\n' "${CLOUDFLARE_API_TOKEN}" > "${CF_INI}")
   chmod 600 "${CF_INI}"
 
   if [ "${WILDCARD:-true}" = "true" ]; then

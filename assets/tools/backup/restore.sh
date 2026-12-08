@@ -12,12 +12,43 @@ else
 fi
 BACKUP_TAR="${1:-}"
 
-mkdir -p "${PROJECT_DIR}"
-PROJECT_DIR="$(cd "${PROJECT_DIR}" && pwd -P)"
-
 if [[ -z "${BACKUP_TAR}" || ! -f "${BACKUP_TAR}" ]]; then
   echo "Usage: $0 /pfad/zu/meowhome-backup-YYYYmmdd-HHMMSS.tar.gz" >&2
   exit 1
+fi
+
+ENGINE_POLICY_TOOL="${INSTALLED_PROJECT_DIR}/tools/runtime_engine.py"
+check_engine_policy() {
+  local policy_project="$1" label="$2"
+  if [[ ! -f "${ENGINE_POLICY_TOOL}" ]]; then
+    echo "ERROR: Runtime-Engine-Policy-Check fehlt (${label}); Wiederherstellung abgebrochen." >&2
+    return 1
+  fi
+  python3 "${ENGINE_POLICY_TOOL}" --project "${policy_project}" >/dev/null
+}
+
+check_private_restore_scope() {
+  python3 - "$@" <<'PY'
+import pathlib, sys
+
+markers = (".hosting-storage", ".hosting-runtime", "state/hosting.sqlite",
+           "state/hosting.sqlite-journal", "state/hosting.sqlite-wal", "state/hosting.sqlite-shm")
+for root in map(pathlib.Path, sys.argv[1:]):
+    for name in markers:
+        try:
+            (root / name).lstat()
+        except FileNotFoundError:
+            continue
+        raise SystemExit("ERROR: Customer hosting state requires dedicated recovery, which is not yet available; ordinary restore refused.")
+PY
+}
+
+# Capture and check destination policy before creating or changing its tree.
+check_private_restore_scope "${PROJECT_DIR}"
+TARGET_ENV_PRESENT="false"
+if [[ -e "${PROJECT_DIR}/.env" || -L "${PROJECT_DIR}/.env" ]]; then
+  TARGET_ENV_PRESENT="true"
+  check_engine_policy "${PROJECT_DIR}" "Ziel"
 fi
 
 compose() {
@@ -32,32 +63,13 @@ compose() {
 }
 
 read_env_value() {
-  local key="$1" env_file="${2:-${PROJECT_DIR}/.env}" value=""
-  [[ -f "${env_file}" ]] || return 0
-  value="$(grep -E "^${key}=" "${env_file}" | tail -n1 | cut -d= -f2- || true)"
-  if [[ ${#value} -ge 2 ]]; then
-    if [[ "${value:0:1}" == '"' && "${value: -1}" == '"' ]] || [[ "${value:0:1}" == "'" && "${value: -1}" == "'" ]]; then
-      value="${value:1:${#value}-2}"
-    fi
-  fi
-  printf '%s' "$value"
-}
-
-set_env_key() {
-  local key="$1" value="$2" tmp
-  [[ -f "${PROJECT_DIR}/.env" ]] || { echo "ERROR: .env fehlt beim Setzen von ${key}." >&2; return 1; }
-  tmp="$(mktemp)"
-  awk -v key="$key" -v value="$value" '
-    BEGIN { written = 0 }
-    $0 ~ ("^" key "=") {
-      if (!written) { print key "=" value; written = 1 }
-      next
-    }
-    { print }
-    END { if (!written) print key "=" value }
-  ' "${PROJECT_DIR}/.env" > "$tmp"
-  cat "$tmp" > "${PROJECT_DIR}/.env"
-  rm -f "$tmp"
+  python3 -IB - "${ENGINE_POLICY_TOOL}" "$1" "$2" <<'PY'
+import pathlib, sys
+sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parent))
+from runtime_engine import read_env
+key, path = sys.argv[2], pathlib.Path(sys.argv[3])
+print(read_env(path, strict_keys=(key,), allow_repeated=True).get(key, ""))
+PY
 }
 
 assert_safe_tar() {
@@ -111,6 +123,10 @@ sensitive_files = required_files | {
     "control/control.token", "control/certbot.token",
     "ftp/users.sqlite", "ftp/ssl/vsftpd.pem",
 }
+ftp_journals = {"ftp/users.sqlite" + suffix for suffix in ("-wal", "-shm", "-journal")}
+sensitive_files.update(ftp_journals)
+if not (root / "ftp/users.sqlite").exists() and any((root / name).exists() for name in ftp_journals):
+    raise SystemExit(f"ERROR: {label} contains an FTP database journal without its database")
 protected_dirs = {"control", "ftp", "ftp/ssl"}
 
 def reject(path, reason):
@@ -179,7 +195,32 @@ if [[ ! -f "${PROJECT_SOURCE}/docker-compose.yml" || ! -f "${PROJECT_SOURCE}/.en
   echo "ERROR: Projektbackup enthaelt keine vollstaendige Runtime (.env/docker-compose.yml)." >&2
   exit 1
 fi
+check_private_restore_scope "${PROJECT_SOURCE}"
 validate_restore_paths "${PROJECT_SOURCE}" "backup" yes
+
+# Copy only after archive extraction, into a new private directory. No archive
+# member can replace the current validator during this restore operation.
+POLICY_DIR="$(mktemp -d "${TMP}/policy-XXXXXX")"
+cp "${ENGINE_POLICY_TOOL}" "${POLICY_DIR}/runtime_engine.py"
+ENGINE_POLICY_TOOL="${POLICY_DIR}/runtime_engine.py"
+
+# Normalize older archives with SQLite journals while still in private staging.
+# Keep database files out of the overlay so it cannot overwrite an open WAL database.
+if [[ -f "${PROJECT_SOURCE}/ftp/users.sqlite" ]]; then
+  cp "${SCRIPT_DIR}/ftp_snapshot.py" "${POLICY_DIR}/ftp_snapshot.py"
+  mkdir -m 700 "${TMP}/ftp-source"
+  for suffix in '' -wal -shm -journal; do
+    entry="${PROJECT_SOURCE}/ftp/users.sqlite${suffix}"
+    [[ ! -e "$entry" ]] || mv -- "$entry" "${TMP}/ftp-source/"
+  done
+  python3 -IB "${POLICY_DIR}/ftp_snapshot.py" normalize "${TMP}/ftp-source/users.sqlite" "${POLICY_DIR}/users.sqlite"
+fi
+
+# Validate both engine policies before resolving Compose or changing the target.
+# An explicitly pinned destination takes precedence over the archived engine.
+if [[ -z "$(read_env_value MEOWHOME_ENGINE_ID "${PROJECT_DIR}/.env")" ]]; then
+  check_engine_policy "${PROJECT_SOURCE}" "Backup"
+fi
 
 # The combined vsftpd PEM is generated state and intentionally excluded from
 # backups. Rebuild it in the extracted staging tree before touching the target
@@ -194,7 +235,8 @@ if [[ "${FTP_TLS}" == "YES" || "${FTP_TLS}" == "TRUE" || "${FTP_TLS}" == "1" || 
     exit 1
   fi
   echo "[restore] FTPS-Zertifikat und Schluessel vorab pruefen..."
-  if ! MEOWHOME_PROJECT_DIR="${PROJECT_SOURCE}" bash "${PEM_BUILDER}"; then
+  FTP_CERT_DOMAIN="$(read_env_value FTP_CERT_DOMAIN "${PROJECT_SOURCE}/.env")"
+  if [[ -z "$FTP_CERT_DOMAIN" ]] || ! MEOWHOME_PROJECT_DIR="${PROJECT_SOURCE}" bash "${PEM_BUILDER}" "$FTP_CERT_DOMAIN"; then
     echo "ERROR: FTPS-PEM konnte aus dem Backup nicht erzeugt werden; Zielprojekt blieb unveraendert." >&2
     exit 1
   fi
@@ -242,6 +284,110 @@ for root_arg in sys.argv[2:]:
 PY
 fi
 
+# Recheck the target before resolving its Compose project.
+if [[ -f "${POLICY_DIR}/users.sqlite" ]]; then
+  python3 -IB "${POLICY_DIR}/ftp_snapshot.py" preflight "${POLICY_DIR}/users.sqlite" "${PROJECT_DIR}/ftp/users.sqlite"
+fi
+check_private_restore_scope "${PROJECT_DIR}"
+if [[ "${TARGET_ENV_PRESENT}" == "true" ]]; then
+  check_engine_policy "${PROJECT_DIR}" "Ziel"
+fi
+# Resolve the destination's project before the archive can replace its Compose
+# files or .env. An empty destination gets Compose's normal directory-based name.
+if [[ -f "${PROJECT_DIR}/docker-compose.yml" ]]; then
+  target_model() { (cd -- "${PROJECT_DIR}" && compose config --format json); }
+else
+  target_env=/dev/null
+  [[ ! -f "${PROJECT_DIR}/.env" ]] || target_env="${PROJECT_DIR}/.env"
+  target_model() {
+    compose --project-directory "${PROJECT_DIR}" --env-file "${target_env}" -f - config --format json <<< 'services: {}'
+  }
+fi
+COMPOSE_PROJECT_NAME="$(target_model | python3 -c 'import json, sys; print(json.load(sys.stdin)["name"])')"
+if [[ ! "${COMPOSE_PROJECT_NAME}" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+  echo "ERROR: Ungültiger Compose-Projektname für das Wiederherstellungsziel." >&2
+  exit 1
+fi
+export COMPOSE_PROJECT_NAME
+
+# An explicit destination pin is location metadata. Preserve it while preparing
+# the staged .env; otherwise the archive's pin must match this engine. Never
+# discover and silently substitute an engine ID. Validate with the shared owner.
+python3 -IB - "${ENGINE_POLICY_TOOL}" "${PROJECT_SOURCE}" "${PROJECT_DIR}" "${TARGET_ENV_PRESENT}" "${COMPOSE_PROJECT_NAME}" <<'PY'
+import codecs, pathlib, sys
+sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parent))
+from runtime_engine import dotenv_literal, engine_policy, assert_engine, env_assignments, locked_env_file, replace_locked_env
+source, target = map(pathlib.Path, sys.argv[2:4])
+try:
+    engine_policy(source)
+    target_id = engine_policy(target)["engine_id"] if sys.argv[4] == "true" else ""
+    location = str(target.resolve())
+    if any(char in location for char in "\r\n"):
+        raise ValueError("Restore target path must fit on a single dotenv line.")
+    settings = {"MEOWHOME_HOST_PROJECT_DIR": dotenv_literal(location), "COMPOSE_PROJECT_NAME": sys.argv[5]}
+    if target_id:
+        settings["MEOWHOME_ENGINE_ID"] = target_id
+    with locked_env_file(source / ".env", write=True) as handle:
+        original = handle.read()
+        content = original.removeprefix(codecs.BOM_UTF8)
+        entries = env_assignments(content, tuple(settings))
+        omit = {entry.line for values in entries.values() for entry in values}
+        newline = b"\r\n" if b"\r\n" in content else b"\n"
+        kept = b"\n".join(line for i, line in enumerate(content.split(b"\n")) if i not in omit)
+        if kept and not kept.endswith(b"\n"):
+            kept += newline
+        if original.startswith(codecs.BOM_UTF8):
+            kept = codecs.BOM_UTF8 + kept
+        updated = kept + b"".join(f"{key}={value}".encode() + newline for key, value in settings.items())
+        replace_locked_env(handle, original, updated)
+    assert_engine(source)
+except ValueError as exc:
+    raise SystemExit(f"ERROR: Restore configuration refused: {exc}") from None
+PY
+
+# Refuse to stop a different installation that happens to have the same name.
+# The admin control container can recreate services with its own /meowhome cwd.
+running_projects="$(docker ps -a --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" --format '{{.ID}} {{.Label "com.docker.compose.project.working_dir"}}')"
+if [[ -n "${running_projects}" ]]; then
+  destination="$(realpath -m -- "${PROJECT_DIR}")"
+  local_container=false
+  while read -r container directory; do
+    if [[ "${directory}" == "${destination}" ]]; then
+      local_container=true
+    elif [[ "${directory}" != /meowhome ]]; then
+      echo "ERROR: Der Compose-Projektname ist bereits durch eine andere Installation belegt." >&2
+      exit 1
+    fi
+  done <<< "${running_projects}"
+  if [[ "${local_container}" != true || ! -f "${PROJECT_DIR}/docker-compose.yml" ]]; then
+    echo "ERROR: Laufende Container können dem Wiederherstellungsziel nicht zugeordnet werden." >&2
+    exit 1
+  fi
+fi
+
+# Compose also permits explicit container names, which are engine-wide. Render
+# the effective overlay before downtime, including a destination-only override.
+mkdir "${TMP}/compose-preview"
+(
+  shopt -s dotglob nullglob
+  for entry in "${PROJECT_SOURCE}"/* "${PROJECT_DIR}"/*; do
+    preview="${TMP}/compose-preview/${entry##*/}"
+    [[ -e "$preview" || -L "$preview" ]] || ln -s -- "$(realpath -ms -- "$entry")" "$preview"
+  done
+  cd -- "${TMP}/compose-preview"
+  compose config --format json
+) | python3 -c 'import json, sys
+for service in json.load(sys.stdin)["services"].values():
+    if service.get("container_name"):
+        print(service["container_name"])' > "${TMP}/container-names"
+occupied="$(docker ps -a --format '{{.Names}} {{.Label "com.docker.compose.project"}}')"
+while read -r name project; do
+  if [[ -n "$name" && "$project" != "$COMPOSE_PROJECT_NAME" ]] && grep -Fxq -- "$name" "${TMP}/container-names"; then
+    echo "ERROR: Der Containername $name ist außerhalb des Wiederherstellungsziels belegt." >&2
+    exit 1
+  fi
+done <<< "$occupied"
+
 if [[ -f "${PROJECT_DIR}/docker-compose.yml" ]]; then
   echo "[restore] Bestehenden Stack stoppen..."
   (cd "${PROJECT_DIR}" && compose down)
@@ -250,6 +396,8 @@ else
 fi
 
 echo "[restore] Projektfiles zurueckspielen (overlay; keine impliziten Loeschungen)..."
+mkdir -p "${PROJECT_DIR}"
+PROJECT_DIR="$(cd "${PROJECT_DIR}" && pwd -P)"
 cp -a "${PROJECT_SOURCE}/." "${PROJECT_DIR}/"
 cd "${PROJECT_DIR}"
 
@@ -262,13 +410,13 @@ if [[ -d "${PROJECT_DIR}/control" ]]; then
     [[ ! -f "${token_file}" ]] || chmod 600 "${token_file}"
   done
 fi
-if [[ -f "${PROJECT_DIR}/ftp/users.sqlite" ]]; then
+if [[ -f "${POLICY_DIR}/users.sqlite" ]]; then
+  python3 -IB "${POLICY_DIR}/ftp_snapshot.py" restore "${POLICY_DIR}/users.sqlite" "${PROJECT_DIR}/ftp/users.sqlite"
+elif [[ -f "${PROJECT_DIR}/ftp/users.sqlite" ]]; then
   chmod 600 "${PROJECT_DIR}/ftp/users.sqlite"
 fi
 
-# Location-specific runtime metadata must follow the restore destination.
-# All user configuration remains untouched.
-set_env_key "MEOWHOME_HOST_PROJECT_DIR" "$PROJECT_DIR"
+check_engine_policy "${PROJECT_DIR}" "Wiederhergestelltes Ziel"
 
 if [[ -f "${TMP}/htdocs.tar.gz" ]]; then
   echo "[restore] htdocs zurueckspielen..."
@@ -277,16 +425,22 @@ else
   echo "[restore] htdocs nicht im Backup; bestehendes htdocs bleibt unveraendert."
 fi
 
-DB_ROOT_PASSWORD="$(read_env_value DB_ROOT_PASSWORD)"
 echo "[restore] DB starten..."
 compose up -d mariadb
+DB_CONTAINER="$(compose ps -q mariadb)"
+if [[ ! "${DB_CONTAINER}" =~ ^[0-9a-f]{12,64}$ ]]; then
+  echo "ERROR: Kein eindeutiger laufender MariaDB-Container im Wiederherstellungsziel." >&2
+  exit 1
+fi
 
 echo "[restore] Warte auf MariaDB..."
+# Compose has just created the destination container with its resolved credential.
+db_client=(docker exec -i "${DB_CONTAINER}" sh -c 'MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}" exec mariadb -uroot "$@"' meowhome-db)
 ready=0
 for i in {1..60}; do
   # ping can succeed even on access denied. TCP also excludes the temporary
   # socket-only server used while a fresh MariaDB data directory initializes.
-  if docker exec -e "MYSQL_PWD=${DB_ROOT_PASSWORD}" meowhome_db mariadb --protocol=tcp -h127.0.0.1 -uroot -Nse 'SELECT 1' >/dev/null 2>&1; then
+  if "${db_client[@]}" --protocol=tcp -h127.0.0.1 -Nse 'SELECT 1' </dev/null >/dev/null 2>&1; then
     ready=1
     echo "[restore] MariaDB ready."
     break
@@ -295,12 +449,12 @@ for i in {1..60}; do
 done
 if [[ "$ready" != "1" ]]; then
   echo "ERROR: MariaDB wurde nicht ready." >&2
-  docker logs --tail 80 meowhome_db || true
+  docker logs --tail 80 "${DB_CONTAINER}" || true
   exit 1
 fi
 
 echo "[restore] Import all-databases.sql.gz (inkl. mysql user/grants)..."
-gunzip -c "${TMP}/db/all-databases.sql.gz" | docker exec -i -e "MYSQL_PWD=${DB_ROOT_PASSWORD}" meowhome_db mariadb -uroot
+gunzip -c "${TMP}/db/all-databases.sql.gz" | "${db_client[@]}"
 
 echo "[restore] Restliche Services starten..."
 compose up -d

@@ -27,7 +27,7 @@
         <div class="field col-6"><label>HTTPS Port</label><input type="number" min="1" max="65535" name="HTTPS_PORT" value="{{ env.HTTPS_PORT or '443' }}"></div>
         <div class="field col-6"><label>phpMyAdmin Bind</label><input name="PHPMYADMIN_BIND" value="{{ env.PHPMYADMIN_BIND or '127.0.0.1' }}"><span class="muted">127.0.0.1 empfohlen</span></div>
         <div class="field col-6"><label>phpMyAdmin Port</label><input type="number" min="1" max="65535" name="PHPMYADMIN_PORT" value="{{ env.PHPMYADMIN_PORT or '8080' }}"></div>
-        <div class="field col-6"><label>FTP Bind</label><input name="FTP_BIND" value="{{ env.FTP_BIND or '0.0.0.0' }}"></div>
+        <div class="field col-6"><label>FTP Bind</label><input name="FTP_BIND" value="{{ env.FTP_BIND or '127.0.0.1' }}"></div>
         <div class="field col-6"><label>FTP Control Port</label><input type="number" min="1" max="65535" name="FTP_PORT" value="{{ env.FTP_PORT or '21' }}"></div>
         <div class="field col-6"><label>FTP Passive von</label><input type="number" min="1" max="65535" name="FTP_PASV_MIN" value="{{ env.FTP_PASV_MIN or '21000' }}"></div>
         <div class="field col-6"><label>FTP Passive bis</label><input type="number" min="1" max="65535" name="FTP_PASV_MAX" value="{{ env.FTP_PASV_MAX or '21010' }}"></div>
@@ -76,6 +76,7 @@
   <div class="grid">
     <section class="card col-6">
       <div class="eyebrow">Database</div><div class="card-title">MariaDB</div>
+      <p class="muted">Diese Werte richten MariaDB beim ersten Start ein. Bei einer bestehenden Datenbank kannst du gültige Zugangsdaten für MeowHome übernehmen. Weitere Datenbanken und Benutzer legst du unter <a href="/databases">Datenbanken</a> an.</p>
       <div class="stack" style="margin-top:14px;">
         <div class="field"><label>DB Name</label><input name="DB_NAME" value="{{ env.DB_NAME }}"></div>
         <div class="field"><label>DB User</label><input name="DB_USER" value="{{ env.DB_USER }}"></div>

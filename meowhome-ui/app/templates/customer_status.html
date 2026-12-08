@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header"><div><h1>{{ customer.name }}</h1><p>Kundenzugang: {{ 'Aktiv' if customer.status == 'active' else 'Gesperrt' }}</p></div>
+<a class="btn" href="/hosting/customers">Kundenverwaltung</a></div>
+<section class="card"><h2>Kundenspeicher</h2>
+{% if customer.storage %}
+<p>Reserviert: {{ customer.storage.size_bytes // mib }} MiB. Obergrenze für Dateien und Verzeichnisse: {{ customer.storage.inode_limit }}.</p>
+{% if customer.status == 'suspended' and not customer.lifecycle_pending %}
+<form method="post" action="/hosting/storage-prepare">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+  <input type="hidden" name="customer_id" value="{{ customer.id }}">
+  <input type="hidden" name="storage_id" value="{{ customer.storage.storage_id }}">
+  <p>Die Erstanlage belegt {{ customer.storage.size_bytes // mib }} MiB auf dem Host. Bei einer Wiederholung prüft MeowHome das vorhandene Dateisystem und erhält die Daten.</p>
+  <button class="btn">Dateisystem vorbereiten oder prüfen</button>
+</form>{% endif %}
+{% elif customer.status == 'suspended' %}
+<form method="post" action="/hosting/storage-reserve" class="toolbar">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+  <input type="hidden" name="customer_id" value="{{ customer.id }}">
+  <input type="hidden" name="revision" value="{{ customer.revision }}">
+  <input type="hidden" name="request_id" value="{{ storage_request_id }}">
+  <label>Speicher (MiB) <input name="size_mib" type="number" min="{{ min_mib }}" max="{{ max_mib }}" step="{{ min_mib }}" placeholder="z. B. 1024" required></label>
+  <label>Maximale Anzahl Dateien und Verzeichnisse <input name="inode_limit" type="number" min="{{ min_inodes }}" max="{{ max_inodes }}" placeholder="z. B. 4096" required></label>
+  <button class="btn">Speicher reservieren</button>
+</form><p class="muted">Die Größe ist in Schritten von {{ min_mib }} MiB wählbar. Beide Grenzen werden bei der Reservierung festgelegt und lassen sich anschließend nicht ändern.</p>
+{% else %}<p>Eine neue Reservierung erfordert einen gesperrten Kunden.</p>{% endif %}</section>
+<section class="card"><h2>Dienststatus</h2>
+{% if not customer.managed %}<p>Für diesen Kunden ist keine verwaltete Laufzeit reserviert.</p>
+{% elif customer.stop and customer.stop.state == 'completed' %}<p>Der letzte Sperrauftrag hat den Dienststopp bestätigt.</p>
+{% elif customer.stop and customer.stop.state == 'pending' %}<p>Der Kundenzugang ist gesperrt. Der Dienststopp steht aus.</p>
+{% else %}<p>Für den aktuellen Kundenstand liegt keine Stoppbestätigung vor.</p>{% endif %}
+{% if customer.status == 'active' or customer.managed %}
+<form method="post" action="/hosting/customer-suspend">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+  <input type="hidden" name="customer_id" value="{{ customer.id }}">
+  <input type="hidden" name="revision" value="{{ customer.revision }}">
+  {% if customer.status == 'active' %}<p>Die Sperre widerruft den Kundenzugang{% if customer.managed %} und stoppt die zugeordneten Dienste{% endif %}. Die Daten bleiben erhalten.</p>{% endif %}
+  <button class="btn" type="submit">{% if customer.stop and customer.stop.state == 'pending' %}Dienststopp wiederholen{% elif customer.stop %}Neuen Dienststopp ausführen{% elif customer.managed %}Kunden sperren und Dienste stoppen{% else %}Kunden sperren{% endif %}</button>
+</form>{% endif %}</section>
+{% endblock %}

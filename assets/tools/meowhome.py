@@ -17,10 +17,18 @@ import tempfile
 import time
 import subprocess
 import sys
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from typing import Any, Iterable
 
-VERSION = "2.9.6"
+if __package__:
+    from .runtime_engine import (EnginePolicyError, assert_engine, duplicate_env_keys, enable_multi,
+                                 engine_policy, env_assignments, env_key_counts, hosting_mode, locked_env_file, read_env)
+else:
+    from runtime_engine import (EnginePolicyError, assert_engine, duplicate_env_keys, enable_multi,
+                                engine_policy, env_assignments, env_key_counts, hosting_mode, locked_env_file, read_env)
+
+VERSION = "2.9.7-dev.1"
 SERVICE_NAMES = (
     "web",
     "php",
@@ -49,6 +57,10 @@ CORE_PATHS = (
     "apache/vhosts",
     "htdocs",
     "tools/ftp/meowftp.py",
+    "tools/hosting.py",
+    "tools/vhost_names.py",
+    "tools/vhost_transactions.py",
+    "tools/runtime_engine.py",
     "tools/backup/backup.sh",
     "tools/backup/restore.sh",
 )
@@ -78,36 +90,6 @@ def project_path(value: str | None = None) -> pathlib.Path:
     if (installed_candidate / "docker-compose.yml").is_file():
         return installed_candidate
     return pathlib.Path(os.path.expanduser("~/meowhome")).resolve()
-
-
-def read_env(path: pathlib.Path) -> dict[str, str]:
-    result: dict[str, str] = {}
-    if not path.is_file():
-        return result
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-            value = value[1:-1]
-        result[key.strip()] = value
-    return result
-
-
-def duplicate_env_keys(path: pathlib.Path) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    if not path.is_file():
-        return counts
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key = line.split("=", 1)[0].strip()
-        if key:
-            counts[key] = counts.get(key, 0) + 1
-    return {key: count for key, count in counts.items() if count > 1}
 
 
 def bool_value(value: str, default: bool = False) -> bool:
@@ -164,7 +146,10 @@ def _int_range(env: dict[str, str], key: str, low: int, high: int, issues: list[
 
 
 def canonical_host_ids(project: pathlib.Path) -> tuple[int, int] | None:
-    env = read_env(project / ".env")
+    try:
+        env = read_env(project / ".env", strict_keys=("PUID", "PGID"), allow_repeated=True)
+    except ValueError:
+        return None
     puid = env.get("PUID", "")
     pgid = env.get("PGID", "")
     if not (puid.isdigit() and pgid.isdigit()):
@@ -196,26 +181,17 @@ def cleanup_legacy_ftp_env(project: pathlib.Path, apply: bool = False) -> dict[s
     env_path = project / ".env"
     if env_path.is_symlink() or not env_path.is_file():
         raise ValueError("Missing or symlink .env; refuse to migrate")
-    canonical = read_env(env_path)
-    if not all(canonical.get(k, "").isdigit() for k in ("PUID", "PGID")):
-        raise ValueError("Canonical PUID/PGID must be present and numeric")
-    if any(k in duplicate_env_keys(env_path) for k in ("PUID", "PGID")):
-        raise ValueError("Duplicate canonical ID keys; resolve before migrating")
     raw = env_path.read_bytes()
-    lines = raw.splitlines(keepends=True)
-    removed = []
-    kept = []
-    for line in lines:
-        try:
-            text = line.decode("utf-8")
-        except UnicodeDecodeError:
-            raise ValueError("The .env file must be UTF-8")
-        key = text.split("=", 1)[0].strip() if "=" in text else ""
-        if key in LEGACY_FTP_ENV_KEYS:
-            removed.append(key)
-        else:
-            kept.append(line)
-    result = {"changed": bool(removed), "keys": sorted(set(removed)), "applied": False}
+    bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
+    content = raw[len(bom):]
+    assignments = env_assignments(content, ("PUID", "PGID", *LEGACY_FTP_ENV_KEYS))
+    for key in ("PUID", "PGID"):
+        entries = assignments.get(key, [])
+        if (len(entries) != 1 or entries[0].exported or entries[0].separator != "="
+                or not entries[0].value.isdigit()):
+            raise ValueError("Canonical PUID/PGID must each have one direct numeric assignment")
+    removed = {entry.line for key in LEGACY_FTP_ENV_KEYS for entry in assignments.get(key, [])}
+    result = {"changed": bool(removed), "keys": sorted(LEGACY_FTP_ENV_KEYS.intersection(assignments)), "applied": False}
     if not apply or not removed:
         return result
     if os.geteuid() != env_path.stat().st_uid:
@@ -245,7 +221,7 @@ def cleanup_legacy_ftp_env(project: pathlib.Path, apply: bool = False) -> dict[s
     fd, temp = tempfile.mkstemp(prefix=".env-migrate-", dir=project)
     try:
         with os.fdopen(fd, "wb") as stream:
-            stream.write(b"".join(kept))
+            stream.write(bom + b"\n".join(line for i, line in enumerate(content.split(b"\n")) if i not in removed))
         os.chmod(temp, 0o600)
         if env_path.read_bytes() != raw:
             raise RuntimeError(".env changed during migration, aborting")
@@ -258,35 +234,76 @@ def cleanup_legacy_ftp_env(project: pathlib.Path, apply: bool = False) -> dict[s
     return result
 
 
+def _private_ftp_table(connection) -> str:
+    """Use the FTP owner's scoped view, retaining pre-binding database support."""
+    schema = dict(connection.execute("SELECT name,type FROM sqlite_master WHERE type IN ('table','view')"))
+    if "user_resource_bindings" in schema:
+        if schema.get("private_users") != "view":
+            raise ValueError("FTP private-account projection is missing")
+        return "private_users"
+    return "users"
+
+
+def webroot_permissions(entry: pathlib.Path, info: os.stat_result, owner: tuple[int, int]) -> dict | None:
+    """Assess directory mode bits for PHP/FTP's configured UID and primary GID."""
+    mode = stat.S_IMODE(info.st_mode)
+    row = {"name": entry.name, "owner": f"{info.st_uid}:{info.st_gid}", "mode": f"{mode:04o}"}
+    if info.st_uid == owner[0]:
+        mode_class, shift = "owner", 6
+    else:
+        # A named user or group ACL can override what the group bits suggest.
+        try:
+            if "system.posix_acl_access" in os.listxattr(entry, follow_symlinks=False):
+                return {**row, "reason": "acl"}
+        except (AttributeError, OSError):
+            return {**row, "reason": "acl_unknown"}
+        mode_class, shift = ("group", 3) if info.st_gid == owner[1] else ("other", 0)
+    bits = mode >> shift
+    missing = [key for bit, key in ((4, "list"), (2, "write"), (1, "traverse")) if not bits & bit]
+    return {**row, "reason": "mode", "class": mode_class, "missing": missing} if missing else None
+
+
 def access_review(project: pathlib.Path) -> dict[str, Any]:
     """Report configuration and resource metadata; no secrets or mutations."""
-    env = read_env(project / ".env")
+    path = project / ".env"
+    declared = {}
+    if path.is_file():
+        with locked_env_file(path) as source:
+            declared = env_key_counts(source.read())
     owner = canonical_host_ids(project)
     report: dict[str, Any] = {"expected_owner": ":".join(map(str, owner)) if owner else None,
-                               "ftp_all_domain_users": [], "webroot_owner_mismatches": []}
+                               "ftp_all_domain_users": [], "webroot_owner_mismatches": [],
+                               "webroot_permission_issues": []}
     db_path = project / "ftp/users.sqlite"
     if db_path.is_file():
         import sqlite3
-        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        with closing(sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+            source = _private_ftp_table(conn)
             cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
             if "access_mode" in cols:
-                users = conn.execute("SELECT username FROM users WHERE enabled=1 AND access_mode='all' ORDER BY username")
+                users = conn.execute(f"SELECT username FROM {source} WHERE enabled=1 AND access_mode='all' ORDER BY username")
             else:
-                users = conn.execute("SELECT username FROM users WHERE enabled=1 AND home_rel='' ORDER BY username")
+                users = conn.execute(f"SELECT username FROM {source} WHERE enabled=1 AND home_rel='' ORDER BY username")
             report["ftp_all_domain_users"] = [r[0] for r in users]
     webroots = project / "htdocs"
     if owner and webroots.is_dir():
         for entry in sorted(webroots.iterdir()):
-            if not entry.is_dir() or entry.is_symlink():
+            try:
+                st = entry.lstat()
+            except FileNotFoundError:
                 continue
-            st = entry.stat()
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            permissions = webroot_permissions(entry, st, owner)
+            if permissions:
+                report["webroot_permission_issues"].append(permissions)
             if (st.st_uid, st.st_gid) != owner:
                 report["webroot_owner_mismatches"].append({
                     "name": entry.name, "owner": f"{st.st_uid}:{st.st_gid}",
                     "mode": f"{stat.S_IMODE(st.st_mode):04o}",
                     "suggestion": "Check app/file-manager write paths before non-recursive owner change"
                 })
-    report["legacy_env_keys"] = sorted(set(env) & LEGACY_FTP_ENV_KEYS)
+    report["legacy_env_keys"] = sorted(LEGACY_FTP_ENV_KEYS.intersection(declared))
     return report
 
 
@@ -339,7 +356,11 @@ def repair_control_plane_permissions(project: pathlib.Path) -> dict[str, Any]:
 def validate_config(project: pathlib.Path) -> list[Issue]:
     issues: list[Issue] = []
     env_path = project / ".env"
-    env = read_env(env_path)
+    try:
+        env = read_env(env_path, strict_keys=("PUID", "PGID"), allow_repeated=True)
+        duplicates = duplicate_env_keys(env_path)
+    except ValueError:
+        return [Issue("error", "env_syntax", "Check .env syntax and the direct PUID/PGID assignments.")]
 
     for rel in CORE_PATHS:
         if not (project / rel).exists():
@@ -348,6 +369,19 @@ def validate_config(project: pathlib.Path) -> list[Issue]:
     if not env:
         issues.append(Issue("error", "env_missing", f"Missing or empty configuration: {env_path}"))
         return issues
+
+    # The same read-only projection used by activation; no implicit migration.
+    import sqlite3
+    if __package__:
+        from .hosting import domain_inventory_for_project, HostingError
+    else:
+        from hosting import domain_inventory_for_project, HostingError
+    try:
+        domain_inventory_for_project(project)
+    except (HostingError, OSError, ValueError, sqlite3.Error):
+        issues.append(Issue("error", "customer_domains_unavailable",
+            "Customer domain configuration or registry cannot be verified.",
+            "Check MEOWHOME_CUSTOMER_DOMAINS_ENABLED and restore the required registry; use explicit hosting migrate for an older schema."))
 
     # Newer published-port keys have stable Compose defaults so older .env files
     # remain valid until the installer persists the explicit values.
@@ -360,7 +394,6 @@ def validate_config(project: pathlib.Path) -> list[Issue]:
     }.items():
         env.setdefault(key, default)
 
-    duplicates = duplicate_env_keys(env_path)
     for key, count in sorted(duplicates.items()):
         severity = "error" if key in {"PUID", "PGID"} else "warning"
         issues.append(Issue(
@@ -403,6 +436,15 @@ def validate_config(project: pathlib.Path) -> list[Issue]:
         if not raw.isdigit():
             issues.append(Issue("error", "numeric_value", f"{key} must be a numeric host id."))
 
+    for role in ("WEB", "PHP", "DB", "FTP"):
+        key = "MEOWHOME_CUSTOMER_" + role + "_IMAGE"
+        if env.get(key) and not re.fullmatch(r"sha256:[0-9a-f]{64}", env[key]):
+            issues.append(Issue("error", "customer_image_id", f"{key} must be an immutable local image ID."))
+    limits = [env.get("MEOWHOME_CUSTOMER_UID_MIN", "23000"), env.get("MEOWHOME_CUSTOMER_UID_MAX", "59999")]
+    if (any(re.fullmatch(r"[0-9]{1,5}", v) is None for v in limits)
+            or not 10000 <= int(limits[0]) <= int(limits[1]) <= 60000):
+        issues.append(Issue("error", "customer_uid_range", "Customer UID/GID range must stay within 10000 through 60000."))
+
     host_project = env.get("MEOWHOME_HOST_PROJECT_DIR", "").strip()
     if not host_project:
         issues.append(Issue(
@@ -431,8 +473,10 @@ def validate_config(project: pathlib.Path) -> list[Issue]:
     if len(set(external_networks)) != len(external_networks):
         issues.append(Issue("warning", "external_network_duplicate", "MEOWHOME_WEB_EXTERNAL_NETWORKS contains duplicate names."))
 
+    cert_enabled = bool_value(env.get("CERTBOT_ENABLED", "true"), True)
+    dns_enabled = bool_value(env.get("DNS_UPDATER_ENABLED", "true"), True)
     domains = [x.strip().lower() for x in env.get("DOMAINS", "").split(",") if x.strip()]
-    if not domains or any(re.search(r"[\s/]", d) for d in domains):
+    if ((cert_enabled or dns_enabled) and not domains) or any(re.search(r"[\s/]", d) for d in domains):
         issues.append(Issue("error", "domains_invalid", "DOMAINS must contain valid comma-separated hostnames."))
 
     overrides = env.get("PROXIED_OVERRIDES", "")
@@ -467,8 +511,6 @@ def validate_config(project: pathlib.Path) -> list[Issue]:
             elif not template.lower().startswith("v=spf1"):
                 issues.append(Issue("error", "spf_template_invalid", f"SPF_TEMPLATE_{slug} must start with v=spf1."))
 
-    cert_enabled = bool_value(env.get("CERTBOT_ENABLED", "true"), True)
-    dns_enabled = bool_value(env.get("DNS_UPDATER_ENABLED", "true"), True)
     challenge = env.get("ACME_CHALLENGE", "dns").lower()
     if challenge not in {"dns", "http"}:
         issues.append(Issue("error", "acme_challenge", "ACME_CHALLENGE must be 'dns' or 'http'."))
@@ -533,30 +575,31 @@ def validate_config(project: pathlib.Path) -> list[Issue]:
     if ftp_db.is_file():
         try:
             import sqlite3
-            con = sqlite3.connect(ftp_db)
+            con = sqlite3.connect(ftp_db.absolute().as_uri() + "?mode=ro", uri=True)
             try:
+                source = _private_ftp_table(con)
                 columns = {row[1] for row in con.execute("PRAGMA table_info(users)")}
                 enabled_users = {
                     row[0] for row in con.execute(
-                        "SELECT username FROM users WHERE enabled=1 ORDER BY username"
+                        f"SELECT username FROM {source} WHERE enabled=1 ORDER BY username"
                     )
                 }
                 if "access_mode" in columns:
                     all_domain_users = {
                         row[0] for row in con.execute(
-                            "SELECT username FROM users WHERE enabled=1 AND access_mode='all' ORDER BY username"
+                            f"SELECT username FROM {source} WHERE enabled=1 AND access_mode='all' ORDER BY username"
                         )
                     }
                     multi_domain_users = {
                         row[0] for row in con.execute(
-                            "SELECT username FROM users WHERE enabled=1 AND access_mode='domains' "
+                            f"SELECT username FROM {source} AS users WHERE enabled=1 AND access_mode='domains' "
                             "AND (SELECT COUNT(*) FROM user_domains d WHERE d.username=users.username) > 1 ORDER BY username"
                         )
                     } if "user_domains" in {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")} else set()
                 else:
                     all_domain_users = {
                         row[0] for row in con.execute(
-                            "SELECT username FROM users WHERE enabled=1 AND home_rel='' ORDER BY username"
+                            f"SELECT username FROM {source} WHERE enabled=1 AND home_rel='' ORDER BY username"
                         )
                     }
                     multi_domain_users = set()
@@ -615,7 +658,7 @@ def validate_config(project: pathlib.Path) -> list[Issue]:
                         "Generated FTP user configs differ from ftp/users.sqlite (" + "; ".join(details) + ").",
                         "Run: sudo ./tools/ftp/meowftp.py apply",
                     ))
-        except (OSError, sqlite3.DatabaseError, sqlite3.OperationalError) as exc:
+        except (OSError, ValueError, sqlite3.DatabaseError, sqlite3.OperationalError) as exc:
             issues.append(Issue("warning", "ftp_user_db", f"Could not inspect ftp/users.sqlite: {exc}"))
 
     if os.name == "posix":
@@ -721,6 +764,10 @@ def validate_config(project: pathlib.Path) -> list[Issue]:
 
 
 def runtime_status(project: pathlib.Path) -> tuple[dict[str, Any], list[Issue]]:
+    try:
+        assert_engine(project)
+    except EnginePolicyError as exc:
+        return {"available": False}, [Issue("error", "docker_engine_policy", str(exc))]
     issues: list[Issue] = []
     compose = compose_command(project)
     if not compose:
@@ -750,7 +797,7 @@ def runtime_status(project: pathlib.Path) -> tuple[dict[str, Any], list[Issue]]:
                     services = []
                     break
 
-    mount_probe = run(["docker", "exec", "meowhome_apache", "sh", "-lc", "test -d /var/www && test -d /etc/letsencrypt"], project, timeout=15)
+    mount_probe = run(compose + ["exec", "-T", "web", "sh", "-lc", "test -d /var/www && test -d /etc/letsencrypt"], project, timeout=15)
     if mount_probe.returncode != 0:
         issues.append(Issue(
             "error",
@@ -762,8 +809,11 @@ def runtime_status(project: pathlib.Path) -> tuple[dict[str, Any], list[Issue]]:
     env = read_env(project / ".env")
     expected_networks = [x.strip() for x in env.get("MEOWHOME_WEB_EXTERNAL_NETWORKS", "").split(",") if x.strip()]
     if expected_networks:
-        inspect = run(["docker", "inspect", "meowhome_apache", "--format", "{{json .NetworkSettings.Networks}}"], project, timeout=15)
-        if inspect.returncode == 0:
+        web_ids = [s.get("ID", "") for s in services if s.get("Service") == "web"]
+        inspect = None
+        if len(web_ids) == 1 and re.fullmatch(r"[a-f0-9]{12,64}", web_ids[0]):
+            inspect = run(["docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", web_ids[0]], project, timeout=15)
+        if inspect is not None and inspect.returncode == 0:
             try:
                 attached = set(json.loads(inspect.stdout.strip() or "{}").keys())
                 missing = [n for n in expected_networks if n not in attached]
@@ -779,6 +829,11 @@ def runtime_status(project: pathlib.Path) -> tuple[dict[str, Any], list[Issue]]:
 
 def doctor(project: pathlib.Path, include_runtime: bool = True) -> dict[str, Any]:
     issues = validate_config(project)
+    if not include_runtime:
+        try:
+            engine_policy(project)
+        except EnginePolicyError as exc:
+            issues.append(Issue("error", "docker_engine_policy", str(exc)))
     runtime: dict[str, Any] = {"skipped": True}
     if include_runtime:
         runtime, runtime_issues = runtime_status(project)
@@ -810,6 +865,7 @@ def schema() -> dict[str, Any]:
             "apache_vhosts": "apache/vhosts/",
             "certificates": "letsencrypt/",
             "runtime_state": "state/",
+            "customer_ownership": "state/hosting.sqlite (explicit initialization; no provisioning)",
         },
         "generated": ["ftp/data/", "docker-compose.override.yml (only for multi-domain FTP views)"],
     }
@@ -830,6 +886,113 @@ def require_compose(project: pathlib.Path) -> list[str]:
     if not cmd:
         raise SystemExit("Docker Compose v2/compatible command not found.")
     return cmd
+
+
+def hosting_ftp_account(project: pathlib.Path, store, args) -> dict:
+    from ftp import meowftp
+
+    database = project / "ftp" / "users.sqlite"
+    if args.hosting_command == "ftp-account":
+        return meowftp.customer_account_info(store, args.resource_id, database_path=database)
+    if engine_policy(project)["mode"] != "multi":
+        raise ValueError("Customer FTP account changes require multi hosting mode")
+    assert_engine(project, required=True)
+    if args.hosting_command in {"ftp-account-enable", "ftp-account-disable"}:
+        return meowftp.update_customer_account(store, args.resource_id, args.revision, database_path=database,
+                                               enabled=args.hosting_command == "ftp-account-enable",
+                                               expected_customer_id=args.customer_id)
+    if args.hosting_command == "ftp-account-sites":
+        return meowftp.update_customer_account(store, args.resource_id, args.revision, database_path=database,
+                                               site_ids=args.site_ids, expected_customer_id=args.customer_id)
+
+    if args.password_stdin:
+        limit = meowftp.FTP_PASSWORD_MAX_BYTES
+        data = sys.stdin.buffer.read(limit + 3)
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
+        elif data.endswith(b"\n"):
+            data = data[:-1]
+        if len(data) > limit:
+            raise ValueError(f"Supply one FTP password of at most {limit} UTF-8 bytes")
+        try:
+            password = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("FTP password must be UTF-8") from None
+    elif sys.stdin.isatty():
+        password = meowftp.prompt_password()
+    else:
+        raise ValueError("Use --password-stdin when running without a terminal")
+    if args.hosting_command == "ftp-account-passwd":
+        return meowftp.update_customer_account(store, args.resource_id, args.revision, database_path=database,
+                                               password=password, expected_customer_id=args.customer_id)
+    with store.suspended_ftp_resource(args.resource_id, args.customer_id):
+        binding = meowftp.create_customer_account(store, args.resource_id, args.username, password,
+                                                   args.site_ids, database_path=database, confirm_password_on_retry=True)
+        return {**meowftp.customer_account_info(store, args.resource_id, database_path=database),
+                "created": binding["created"]}
+
+
+def prepare_storage_image(project: pathlib.Path, store, customer_id: str, *, expected_storage_id: str | None = None) -> dict:
+    """Trusted WSL operator operation; prepares storage without activating it."""
+    if os.name != "posix" or os.geteuid() != 0:
+        raise ValueError("Storage preparation requires the WSL operator running as root")
+    if engine_policy(project)["mode"] != "multi":
+        raise ValueError("Storage preparation requires MEOWHOME_HOSTING_MODE=multi")
+    assert_engine(project, required=True)
+    values = read_env(project / ".env", strict_keys=("MEOWHOME_HOST_PROJECT_DIR",))
+    if __package__:
+        from .hosting_preflight import configured_host_project, runtime_compose_environment
+    else:
+        from hosting_preflight import configured_host_project, runtime_compose_environment
+    host_path = configured_host_project(project, values)
+    definition = store.get_customer_storage(customer_id)
+    if expected_storage_id is not None and definition["storage_id"] != expected_storage_id:
+        raise ValueError("Customer storage reservation changed")
+    if not any(c["id"] == customer_id and c["status"] == "suspended" for c in store.list_customers()):
+        raise ValueError("Storage preparation requires a suspended customer")
+    if __package__:
+        from .hosting import NotFoundError
+    else:
+        from hosting import NotFoundError
+    try:
+        lifecycle = store.get_managed_lifecycle_intent(customer_id)
+    except NotFoundError:
+        pass
+    else:
+        if lifecycle["state"] == "pending":
+            raise ValueError("Customer has pending lifecycle work; finish suspension before preparing storage")
+    if __package__:
+        from .hosting_storage import StorageAdapter, StorageSpec, StorageError
+    else:
+        from hosting_storage import StorageAdapter, StorageSpec, StorageError
+    spec = StorageSpec(definition["storage_id"], definition["filesystem_uuid"],
+                       definition["size_bytes"], definition["inode_limit"])
+    storage = project / ".hosting-storage"
+    storage.mkdir(mode=0o700, exist_ok=True)
+    st = storage.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o077:
+        raise ValueError("Storage directory must be a real root-owned private directory")
+    compose = require_compose(project)
+    assert_engine(project, required=True)
+    # Use only the installed service definition; personal overrides and inherited
+    # Compose file selections must not change this privileged helper operation.
+    command = compose + ["--file", str(project / "docker-compose.yml"), "--project-directory", str(project),
+                         "run", "--rm", "--no-deps", "--build", "-T", "storage", "prepare"]
+    env = runtime_compose_environment(project, host_path)
+    try:
+        result = subprocess.run(command, cwd=project, env=env, input=json.dumps(asdict(spec)),
+                                text=True, capture_output=True, timeout=1900, check=False)
+        # Build progress can precede the helper's single response line.
+        response = json.loads(result.stdout.rstrip().splitlines()[-1])
+        if (result.returncode != 0 or response.get("ok") is not True
+                or response.get("result") != "/storage/" + spec.resource_id + ".ext4"):
+            raise ValueError("Storage preparation did not complete; retry retains existing data")
+        inspected = StorageAdapter(storage).inspect(spec)
+    except (OSError, subprocess.SubprocessError, StorageError, IndexError, AttributeError, json.JSONDecodeError):
+        raise ValueError("Storage preparation could not be verified; inspect and retry the same customer") from None
+    return {"customer_id": customer_id, "storage_id": spec.resource_id, "prepared": True,
+            "filesystem_uuid": inspected["filesystem_uuid"], "size_bytes": inspected["size_bytes"],
+            "inode_count": inspected["inode_count"], "customer_status": "suspended"}
 
 
 def valid_service(name: str) -> str:
@@ -870,12 +1033,245 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("repair-control-plane")
     p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("hosting", help="Local operator commands for customer definitions and managed runtimes")
+    hosting_sub = p.add_subparsers(dest="hosting_command", required=True)
+    hp = hosting_sub.add_parser("mode", help="Report hosting mode and the selected Docker engine")
+    hp.add_argument("--json", action="store_true")
+    hp = hosting_sub.add_parser("enable-multi", help="Enable multi mode on the explicitly confirmed Docker Desktop engine")
+    hp.add_argument("--engine-id", required=True)
+    hp.add_argument("--json", action="store_true")
+    for action in ("init", "migrate", "list", "capacity", "create", "suspend"):
+        hp = hosting_sub.add_parser(action)
+        hp.add_argument("--json", action="store_true")
+        if action == "create":
+            hp.add_argument("name", help="Display name; creates a suspended definition only")
+        if action == "suspend":
+            hp.add_argument("customer_id")
+            hp.add_argument("--revision", type=int, required=True)
+    for action in ("domains", "site-create", "site-domains", "site-release-domains"):
+        hp = hosting_sub.add_parser(action)
+        hp.add_argument("--json", action="store_true")
+        if action == "site-create":
+            hp.add_argument("customer_id")
+            hp.add_argument("hostnames", nargs="+")
+        elif action in {"site-domains", "site-release-domains"}:
+            hp.add_argument("site_id")
+            hp.add_argument("--revision", type=int, required=True)
+            if action == "site-domains":
+                hp.add_argument("hostnames", nargs="+")
+    for action, help_text in (
+        ("ftp-endpoint", "Show the desired FTPS ports and their revision"),
+        ("ftp-endpoint-check", "Check assigned FTPS ports against configured and running Docker TCP bindings"),
+        ("ftp-endpoint-set", "Assign FTPS ports to a suspended customer without opening listeners"),
+        ("ftp-endpoint-clear", "Release a suspended customer's desired FTPS ports"),
+    ):
+        hp = hosting_sub.add_parser(action, help=help_text)
+        hp.add_argument("customer_id")
+        hp.add_argument("--json", action="store_true")
+        if action in {"ftp-endpoint-set", "ftp-endpoint-clear"}:
+            hp.add_argument("--revision", type=int, required=True, help="Endpoint revision shown by ftp-endpoint")
+        if action == "ftp-endpoint-set":
+            hp.add_argument("--control-port", type=int, required=True)
+            hp.add_argument("--passive-min", type=int, required=True)
+            hp.add_argument("--passive-max", type=int, required=True)
+    hp = hosting_sub.add_parser("ftp-resource-reserve", help="Reserve an FTP resource for a suspended customer")
+    hp.add_argument("customer_id")
+    hp.add_argument("--request-id", required=True, help="Reuse this ID when retrying the same reservation")
+    hp.add_argument("--json", action="store_true")
+    hp = hosting_sub.add_parser("ftp-accounts", help="List a customer's FTP logins, sites and unbound reservations")
+    hp.add_argument("customer_id")
+    hp.add_argument("--json", action="store_true")
+    for action, help_text in (
+        ("ftp-account", "Read the account's site assignments, desired login state and revision"),
+        ("ftp-account-create", "Create a disabled FTP account for the resource and its assigned sites"),
+        ("ftp-account-enable", "Enable the account for future FTP provisioning"),
+        ("ftp-account-disable", "Disable the account for future FTP provisioning"),
+        ("ftp-account-sites", "Replace the account's assigned sites within the same customer"),
+        ("ftp-account-passwd", "Replace the password of a suspended customer's FTP account"),
+    ):
+        hp = hosting_sub.add_parser(action, help=help_text)
+        hp.add_argument("resource_id", help="FTP resource ID returned by ftp-resource-reserve")
+        hp.add_argument("--json", action="store_true")
+        if action == "ftp-account-create":
+            hp.add_argument("username")
+        if action in {"ftp-account-create", "ftp-account-sites"}:
+            hp.add_argument("site_ids", nargs="+", help="Site resource IDs belonging to the same customer")
+        if action != "ftp-account":
+            hp.add_argument("--customer-id", help="Require the resource to belong to this selected customer")
+        if action in {"ftp-account-create", "ftp-account-passwd"}:
+            hp.add_argument("--password-stdin", action="store_true", help="Read the FTP password from one UTF-8 input line")
+        if action not in {"ftp-account", "ftp-account-create"}:
+            hp.add_argument("--revision", required=True, type=int, help="Account revision shown by ftp-account")
+    for action in ("storage", "storage-reserve", "storage-prepare"):
+        help_text = ("Prepare a reserved image through Compose; requires WSL root and a pinned engine"
+                     if action == "storage-prepare" else "Customer storage definition only; creates no image or service")
+        hp = hosting_sub.add_parser(action, help=help_text)
+        hp.add_argument("customer_id")
+        hp.add_argument("--json", action="store_true")
+        if action == "storage-reserve":
+            hp.add_argument("--size-mib", type=int, required=True)
+            hp.add_argument("--inodes", type=int, required=True)
+            hp.add_argument("--request-id", required=True, help="Reuse this ID when retrying the same request")
+            hp.add_argument("--revision", type=int, required=True)
+        elif action == "storage-prepare":
+            hp.add_argument("--expected-storage-id", help="Prepare only this previously observed reservation")
+    for action in ("runtime", "runtime-state", "runtime-config", "runtime-prepare", "runtime-recover", "runtime-update", "runtime-stop"):
+        hp = hosting_sub.add_parser(action, help="Customer runtime identity/preparation; does not start services")
+        hp.add_argument("customer_id")
+        hp.add_argument("--json", action="store_true")
+        if action in {"runtime-prepare", "runtime-update"}:
+            hp.add_argument("--web-only", action="store_true",
+                            help="Prepare this customer with web, PHP and database only")
+        if action in {"runtime-prepare", "runtime-stop"}:
+            hp.add_argument("--request-id", required=True, help="Reuse this ID when retrying the same request")
+            hp.add_argument("--revision", type=int, required=True)
+        elif action == "runtime-update":
+            hp.add_argument("--revision", type=int, required=True)
+            hp.add_argument("--expected-manifest", required=True,
+                            help="Current manifest_sha256 from runtime-config; retain it for an exact retry")
+    check_help = "Read-only pre-start configuration and network check for a web-only runtime (WSL root)"
+    hp = hosting_sub.add_parser("runtime-check-web", help=check_help, description=check_help)
+    hp.add_argument("customer_id")
+    hp.add_argument("--revision", type=int, required=True)
+    hp.add_argument("--json", action="store_true")
+    start_help = "Start a prepared web-only runtime and verify its isolated services (WSL root)"
+    hp = hosting_sub.add_parser("runtime-start-web", help=start_help, description=start_help)
+    hp.add_argument("customer_id")
+    hp.add_argument("--request-id", required=True, help="Reuse this ID when retrying the same request")
+    hp.add_argument("--revision", type=int, required=True)
+    hp.add_argument("--json", action="store_true")
+    health_help = "Verify an active web-only runtime and its live services (WSL root)"
+    hp = hosting_sub.add_parser("runtime-health-web", help=health_help, description=health_help)
+    hp.add_argument("customer_id")
+    hp.add_argument("--json", action="store_true")
     return parser
 
 
 def main(argv: Iterable[str] | None = None) -> int:
     args = build_parser().parse_args(list(argv) if argv is not None else None)
     project = project_path(args.project)
+
+    if args.command in {"up", "restart", "logs", "repair-control-plane"}:
+        try:
+            assert_engine(project)
+        except EnginePolicyError as exc:
+            print(f"Operation refused: {exc}", file=sys.stderr)
+            return 1
+
+    if args.command == "hosting" and args.hosting_command in {"mode", "enable-multi"}:
+        try:
+            if not (project / "docker-compose.yml").is_file():
+                raise EnginePolicyError("Select an existing MeowHome runtime with --project")
+            if args.hosting_command == "mode":
+                result = hosting_mode(project)
+            else:
+                result = enable_multi(project, args.engine_id)
+        except EnginePolicyError as exc:
+            print(f"Hosting operation refused: {exc}", file=sys.stderr)
+            return 1
+        print_value(result, args.json)
+        return 0
+
+    if args.command == "hosting":
+        # Loaded only here: installing the core does not initialize customer data
+        # or add a public authentication/provisioning path.
+        import sqlite3
+        from hosting import HostingError, HostingStore
+        try:
+            if not (project / "docker-compose.yml").is_file():
+                raise ValueError("Select an existing MeowHome runtime with --project")
+            store = HostingStore(project / "state" / "hosting.sqlite")
+            if args.hosting_command == "init":
+                result = store.initialize()
+            elif args.hosting_command == "migrate":
+                result = store.migrate()
+            elif args.hosting_command == "list":
+                result = store.list_customers()
+            elif args.hosting_command == "capacity":
+                result = store.get_capacity()
+            elif args.hosting_command == "create":
+                result = store.create_customer(args.name)
+            elif args.hosting_command == "suspend":
+                from hosting_lifecycle import suspend_customer
+                result = suspend_customer(project, store, args.customer_id, args.revision)
+            elif args.hosting_command == "domains":
+                result = store.list_site_domains()
+            elif args.hosting_command == "site-create":
+                result = store.create_site(args.customer_id, args.hostnames)
+            elif args.hosting_command == "site-domains":
+                result = store.set_site_domains(args.site_id, args.hostnames, args.revision)
+            elif args.hosting_command == "ftp-endpoint":
+                result = store.get_ftp_endpoint(args.customer_id)
+            elif args.hosting_command == "ftp-endpoint-check":
+                from hosting_provision import check_ftp_endpoint
+                result = check_ftp_endpoint(project, store, args.customer_id)
+            elif args.hosting_command == "ftp-endpoint-set":
+                result = store.set_ftp_endpoint(args.customer_id, args.revision, args.control_port,
+                                                args.passive_min, args.passive_max)
+            elif args.hosting_command == "ftp-endpoint-clear":
+                result = store.clear_ftp_endpoint(args.customer_id, args.revision)
+            elif args.hosting_command == "ftp-resource-reserve":
+                result = store.reserve_ftp_resource(args.customer_id, args.request_id)
+            elif args.hosting_command == "ftp-accounts":
+                from ftp.meowftp import customer_account_inventory
+                result = customer_account_inventory(store, args.customer_id, database_path=project / "ftp/users.sqlite")
+            elif args.hosting_command in {"ftp-account", "ftp-account-create", "ftp-account-enable",
+                                          "ftp-account-disable", "ftp-account-sites", "ftp-account-passwd"}:
+                result = hosting_ftp_account(project, store, args)
+            elif args.hosting_command == "storage":
+                result = store.get_customer_storage(args.customer_id)
+            elif args.hosting_command == "storage-reserve":
+                result = store.prepare_customer_storage(args.customer_id, args.size_mib * 1024 * 1024,
+                                                        args.inodes, args.request_id, args.revision)
+            elif args.hosting_command == "storage-prepare":
+                result = prepare_storage_image(project, store, args.customer_id, expected_storage_id=args.expected_storage_id)
+            elif args.hosting_command == "runtime":
+                result = store.get_customer_runtime(args.customer_id)
+            elif args.hosting_command == "runtime-state":
+                result = store.get_managed_lifecycle_intent(args.customer_id)
+            elif args.hosting_command == "runtime-config":
+                from hosting_runtime_files import read_manifest
+                identity = store.get_customer_runtime(args.customer_id)
+                result = read_manifest(project, args.customer_id, identity["uid"], identity["gid"])
+            elif args.hosting_command == "runtime-prepare":
+                from hosting_provision import prepare_runtime
+                result = prepare_runtime(project, store, args.customer_id, args.request_id, args.revision,
+                                         web_only=args.web_only)
+            elif args.hosting_command == "runtime-recover":
+                from hosting_provision import recover_runtime
+                result = recover_runtime(project, store, args.customer_id)
+            elif args.hosting_command == "runtime-update":
+                from hosting_provision import update_runtime
+                result = update_runtime(project, store, args.customer_id, args.revision, args.expected_manifest,
+                                        web_only=args.web_only)
+            elif args.hosting_command == "runtime-stop":
+                from hosting_lifecycle import stop_runtime
+                result = stop_runtime(project, store, args.customer_id, args.request_id, args.revision)
+            elif args.hosting_command == "runtime-check-web":
+                from hosting_activation import plan_web_activation
+                result = plan_web_activation(project, store, args.customer_id, args.revision)
+            elif args.hosting_command == "runtime-start-web":
+                from hosting_activation import start_web_runtime
+                result = start_web_runtime(project, store, args.customer_id, args.request_id, args.revision)
+            elif args.hosting_command == "runtime-health-web":
+                from hosting_web_health import verify_web_health
+                result = verify_web_health(project, store, args.customer_id)
+            else:
+                result = store.release_site_domains(args.site_id, args.revision)
+        except (HostingError, OSError, ValueError, sqlite3.Error) as exc:
+            if args.hosting_command == "runtime-health-web":
+                from hosting_web_health import WEB_HEALTH_REFUSED
+                print_value(WEB_HEALTH_REFUSED, args.json)
+            else:
+                detail = "database unavailable" if isinstance(exc, sqlite3.Error) else str(exc)
+                print(f"Hosting operation refused: {detail}", file=sys.stderr)
+            return 1
+        print_value(result, args.json)
+        if args.hosting_command == "ftp-endpoint-check":
+            return int(bool(result["docker_tcp_conflicts"]))
+        return 1 if isinstance(result, dict) and (result.get("services_stopped") is False
+              or args.hosting_command == "runtime-start-web" and result.get("error")) else 0
 
     if args.command == "schema":
         print_value(schema(), args.json)
@@ -906,9 +1302,11 @@ def main(argv: Iterable[str] | None = None) -> int:
         print_value(result, args.json)
         return 0
     if args.command == "repair-control-plane":
+        from vhost_transactions import vhost_guard
         try:
-            result = repair_control_plane_permissions(project)
-        except (OSError, RuntimeError) as exc:
+            with vhost_guard(project):
+                result = repair_control_plane_permissions(project)
+        except (OSError, RuntimeError, ValueError) as exc:
             print(f"repair-control-plane failed: {exc}", file=sys.stderr)
             return 1
         print_value(result, args.json)
@@ -916,14 +1314,31 @@ def main(argv: Iterable[str] | None = None) -> int:
 
     compose = require_compose(project)
     if args.command == "up":
+        from vhost_transactions import vhost_guard, validate_activation, VhostPolicyError
         cmd = compose + ["up", "-d"]
         if args.build:
             cmd.append("--build")
-        proc = subprocess.run(cmd, cwd=project, check=False)
+        try:
+            with vhost_guard(project):
+                validate_activation(project)
+                proc = subprocess.run(cmd, cwd=project, check=False)
+        except (VhostPolicyError, OSError) as exc:
+            print(f"Activation refused: {exc}", file=sys.stderr)
+            return 1
         return proc.returncode
     if args.command == "restart":
         service = valid_service(args.service)
-        proc = subprocess.run(compose + ["restart", service], cwd=project, check=False)
+        if service == "web":
+            from vhost_transactions import vhost_guard, validate_activation, VhostPolicyError
+            try:
+                with vhost_guard(project):
+                    validate_activation(project)
+                    proc = subprocess.run(compose + ["restart", service], cwd=project, check=False)
+            except (VhostPolicyError, OSError) as exc:
+                print(f"Activation refused: {exc}", file=sys.stderr)
+                return 1
+        else:
+            proc = subprocess.run(compose + ["restart", service], cwd=project, check=False)
         return proc.returncode
     if args.command == "logs":
         service = valid_service(args.service)

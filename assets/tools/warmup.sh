@@ -27,11 +27,13 @@ docker_server_ready() {
 
 probe_image() {
   local image
-  image="$(docker inspect --format '{{.Image}}' meowhome_apache 2>/dev/null || true)"
-  if [[ "$image" =~ ^sha256: ]]; then
+  image="$(compose images -q web 2>/dev/null || true)"
+  if [[ "$image" =~ ^(sha256:)?[0-9a-f]{12,64}$ ]]; then
     printf '%s\n' "$image"
   else
-    printf '%s\n' 'meowhome-web'
+    compose config --format json | python3 -c 'import json, sys
+model = json.load(sys.stdin)
+print(model["services"]["web"].get("image") or model["name"] + "-web")'
   fi
 }
 
@@ -48,9 +50,12 @@ wsl_bind_mount_ready() {
 
 log "warmup: start (base=$BASE)"
 for i in $(seq 1 180); do
-  if docker_server_ready && wsl_bind_mount_ready; then
-    log "Docker API and WSL bind mounts are ready."
-    break
+  if docker_server_ready; then
+    python3 "$BASE/tools/runtime_engine.py" --project "$BASE"
+    if wsl_bind_mount_ready; then
+      log "Docker API and WSL bind mounts are ready."
+      break
+    fi
   fi
   if (( i % 10 == 0 )); then
     log "Waiting for Docker Desktop WSL integration... (${i}s)"
@@ -65,5 +70,6 @@ done
 # Compose owns lifecycle. Recreate after WSL integration is proven healthy so
 # containers created during the startup race cannot retain stale bind-mount mirrors.
 log "Recreating MeowHome services via Compose..."
+python3 "$BASE/tools/runtime_engine.py" --project "$BASE"
 compose up -d --force-recreate --no-build
 log "warmup: done"

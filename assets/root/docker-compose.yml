@@ -1,4 +1,30 @@
 services:
+  # Fixed internal one-shot operations. Never started by the default stack.
+  storage:
+    profiles: [hosting-maintenance]
+    build:
+      context: ./meowhome-storage
+      dockerfile: Dockerfile
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SYS_ADMIN, MKNOD]
+    devices:
+      - /dev/loop-control:/dev/loop-control:rw
+    device_cgroup_rules:
+      - 'b 7:* rwm'
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 32
+    restart: 'no'
+    volumes:
+      - type: bind
+        source: ${MEOWHOME_HOST_PROJECT_DIR}/.hosting-storage
+        target: /storage
+        bind:
+          create_host_path: false
+
   web:
     build:
       context: ./web
@@ -96,13 +122,16 @@ services:
       dockerfile: Dockerfile
     container_name: meowhome_ftp
     env_file: ./.env
+    environment:
+      FTP_PASV_MIN: "${FTP_PASV_MIN:-21000}"
+      FTP_PASV_MAX: "${FTP_PASV_MAX:-21010}"
     volumes:
       - "${MEOWHOME_HOST_PROJECT_DIR:-.}/htdocs:/var/www:rw"
       - "${MEOWHOME_HOST_PROJECT_DIR:-.}/ftp/data:/etc/vsftpd:rw"
       - "${MEOWHOME_HOST_PROJECT_DIR:-.}/ftp/ssl:/etc/ssl/private:ro"
     ports:
       - "${FTP_BIND:-0.0.0.0}:${FTP_PORT:-21}:21"
-      - "${FTP_BIND:-0.0.0.0}:${FTP_PASV_MIN}-${FTP_PASV_MAX}:${FTP_PASV_MIN}-${FTP_PASV_MAX}"
+      - "${FTP_BIND:-0.0.0.0}:${FTP_PASV_MIN:-21000}-${FTP_PASV_MAX:-21010}:${FTP_PASV_MIN:-21000}-${FTP_PASV_MAX:-21010}"
     restart: unless-stopped
 
   control:
@@ -111,6 +140,7 @@ services:
       dockerfile: Dockerfile
     container_name: meowhome_control
     environment:
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:?Compose project name must be set}
       MEOWHOME_PROJECT_DIR: /meowhome
       MEOWHOME_HOST_PROJECT_DIR: ${MEOWHOME_HOST_PROJECT_DIR:?MEOWHOME_HOST_PROJECT_DIR must be set}
       MEOWHOME_CONTROL_TOKEN_FILE: /run/secrets/meowhome-control-token

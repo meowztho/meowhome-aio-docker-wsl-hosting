@@ -32,4 +32,40 @@
   <section class="card col-8"><div class="card-header"><div><div class="eyebrow">Runtime</div><div class="card-title">Services</div></div><span class="badge {{ 'ok' if docker_ok and running == containers|length else 'warning' }}">{{ running }}/{{ containers|length }} running</span></div><div class="resource-list">{% for c in containers %}<div class="resource-row"><div class="resource-main"><strong>{{ c.name|replace('meowhome_','') }}</strong><div class="muted">{{ c.image or 'lokales Image' }}</div></div><div class="resource-meta"><span class="badge {{ 'ok' if c.status == 'running' else 'warning' }}">{{ c.status }}</span></div><div class="resource-meta">{{ c.health or '—' }}</div><div><a class="btn btn-sm btn-ghost" href="/container/{{ c.name }}/logs?lines=200">Logs</a></div></div>{% endfor %}</div></section>
   <aside class="card col-4"><div class="eyebrow">Quick actions</div><div class="card-title">Administration</div><div class="stack" style="margin-top:14px"><a class="btn btn-primary btn-block" href="/sites/new">Neue Website</a><a class="btn btn-block" href="/databases">Datenbank verwalten</a><a class="btn btn-block" href="/ftp">FTP-Benutzer verwalten</a><a class="btn btn-block" href="/backup">Backup erstellen</a></div><hr><div class="muted">Projekt: <code>{{ project_dir }}</code></div></aside>
 </div>
+{% set hosting = hosting_mode|default({}) %}
+<section class="card" style="margin-top:16px;">
+  <div class="card-header">
+    <h2 class="card-title">Betriebsmodus</h2>
+    {% if hosting.mode == 'multi' %}<span class="badge ok">Mehrkundenmodus</span>
+    {% elif hosting.mode == 'single' %}<span class="badge">Einzelbetrieb</span>
+    {% else %}<span class="badge warning">Status nicht verfügbar</span>{% endif %}
+  </div>
+  <p class="muted">Kunden-Login und öffentliches Routing befinden sich in Vorbereitung. Kundenservices werden separat gestartet.</p>
+  {% if hosting.can_enable %}
+  <p>Die Aktivierung bindet den Mehrkundenmodus an Docker Desktop mit der Engine-ID <code>{{ hosting.engine_id }}</code>.</p>
+  <form method="post" action="/hosting/enable-multi" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+    <input type="hidden" name="engine_id" value="{{ hosting.engine_id }}">
+    <label><input type="checkbox" name="confirm" value="yes" required> Ich bestätige die angezeigte Docker-Engine für den Mehrkundenmodus.</label>
+    <div><button class="btn" type="submit">Mehrkundenmodus aktivieren</button></div>
+  </form>
+  {% elif hosting.mode == 'single' %}
+  <p class="notice">Für die Aktivierung muss die ausgewählte Docker-Desktop-Engine erreichbar und mit der Konfiguration vereinbar sein.</p>
+  {% elif hosting.mode == 'multi' and not hosting.engine_matches %}
+  <p class="notice">Die konfigurierte Docker-Engine ist derzeit nicht bestätigt.</p>
+  {% endif %}
+  {% if hosting.mode == 'multi' %}<a class="btn btn-primary" href="/hosting/customers">Kunden und Domains verwalten</a> <a class="btn" href="/hosting/ftp-accounts">FTP-Konten der Kunden verwalten</a>{% endif %}
+</section>
+<section class="card" style="margin-top:16px;">
+  <div class="card-header"><div><div class="eyebrow">Mehrkundenbetrieb vorbereiten</div><div class="card-title">Künftiger Portal-VHost</div></div><span class="badge warning">Inaktiv</span></div>
+  <p class="muted">Diese Auswahl merkt nur den vorgesehenen VHost vor. Kundenportal, Routing und Mehrkundenbetrieb werden dadurch nicht aktiviert. Bestehende Websites bleiben unverändert.</p>
+  {% if portal_vhost and portal_vhost not in portal_vhosts %}<div class="notice">Die gespeicherte Auswahl {{ portal_vhost }} ist nicht mehr verfügbar. Bitte neu auswählen oder löschen.</div>{% endif %}
+  <form method="post" action="/hosting/portal-vhost" class="toolbar">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+    <label for="portal-vhost">Vorhandener VHost</label>
+    <select id="portal-vhost" name="host"><option value="">Keine Auswahl</option>{% for host in portal_vhosts %}<option value="{{ host }}" {% if host == portal_vhost %}selected{% endif %}>{{ host }}</option>{% endfor %}</select>
+    <button class="btn" type="submit">Auswahl speichern</button>
+  </form>
+  <p class="muted">Nur eindeutig prüfbare, von MeowHome erzeugte VHosts stehen zur Auswahl.</p>
+</section>
 {% endblock %}

@@ -2,6 +2,7 @@
 set -euo pipefail
 
 PROJECT_DIR="${MEOWHOME_PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../tools" && pwd)"
 cd "$PROJECT_DIR"
 
 read_env_key() {
@@ -34,27 +35,20 @@ if [[ ! -s "$CRT" || ! -s "$KEY" ]]; then
   exit 1
 fi
 
-# Validate the first certificate in the chain and the private key without
-# exposing key material, then require their public keys to match.
-if ! openssl x509 -in "$CRT" -noout >/dev/null 2>&1; then
-  echo "Error: certificate file is invalid: $CRT" >&2
-  exit 1
-fi
-if ! openssl pkey -in "$KEY" -noout -check >/dev/null 2>&1; then
-  echo "Error: private key file is invalid: $KEY" >&2
-  exit 1
-fi
-CERT_PUBLIC_KEY="$(openssl x509 -in "$CRT" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256)"
-KEY_PUBLIC_KEY="$(openssl pkey -in "$KEY" -pubout -outform DER | openssl dgst -sha256)"
-if [[ "$CERT_PUBLIC_KEY" != "$KEY_PUBLIC_KEY" ]]; then
-  echo "Error: certificate and private key do not match." >&2
-  exit 1
-fi
+# Validate the same in-memory snapshot that is published. Public customer
+# endpoints use this shared owner with hostname/trust verification enabled.
+python3 - "$DOMAIN" "$TOOLS_DIR" <<'PY'
+import os, pathlib, secrets, sys
+sys.path.insert(0, sys.argv[2])
+from ftp.tls import read_pem
+
+try:
+    pem = read_pem(pathlib.Path.cwd(), sys.argv[1])
+except ValueError as exc:
+    print("Error: " + str(exc), file=sys.stderr)
+    raise SystemExit(1)
 
 # Anchor output to real directories so a linked ftp/ssl cannot redirect the key.
-python3 - "$CRT" "$KEY" <<'PY'
-import os, pathlib, secrets, sys
-
 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 ftp_fd = os.open("ftp", flags)
 try:
@@ -68,11 +62,11 @@ try:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=ssl_fd)
         try:
             with os.fdopen(fd, "wb") as output:
-                output.write(pathlib.Path(sys.argv[1]).read_bytes())
-                output.write(pathlib.Path(sys.argv[2]).read_bytes())
+                output.write(pem)
                 output.flush()
                 os.fsync(output.fileno())
             os.replace(temporary, "vsftpd.pem", src_dir_fd=ssl_fd, dst_dir_fd=ssl_fd)
+            os.fsync(ssl_fd)
         finally:
             try:
                 os.unlink(temporary, dir_fd=ssl_fd)

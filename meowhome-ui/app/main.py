@@ -1,4 +1,8 @@
 import base64
+import io
+import stat
+import tempfile
+import threading
 import os
 import time
 import pathlib
@@ -9,7 +13,6 @@ import json
 import secrets
 import ssl
 import hashlib
-import fnmatch
 import hmac
 import urllib.error
 import urllib.parse
@@ -24,6 +27,11 @@ from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse
 from .domain_tls_health import certificate_details, certificate_covers_hostname, choose_covered_certificate, enrich_sites, site_tls_health
 from .activity import recent_activity
 from .vhost_alias_editor import UnsupportedVhost, plan_alias_edit
+from assets.tools import vhost_names
+from assets.tools.hosting import CAPACITY_LIMITS, StoreError, capacity_limit
+from assets.tools.hosting_storage import MAX_INODES, MAX_SIZE, MIB, MIN_INODES, MIN_SIZE
+from assets.tools.runtime_engine import ENGINE_ID_RE, EnginePolicyError, EnvAssignment, dotenv_literal, env_assignments, locked_env_file, replace_locked_env
+from assets.tools.vhost_transactions import validate_dependencies, combined_inventory
 
 
 APP_TITLE = "MeowHome Control Panel"
@@ -33,6 +41,7 @@ VHOST_DIR = os.path.join(PROJECT_DIR, "apache", "vhosts")
 BACKUPS_DIR = os.path.join(PROJECT_DIR, "backups")
 BACKUP_TOOL = os.path.join(PROJECT_DIR, "tools", "backup", "backup.sh")
 ENV_PATH = os.path.join(PROJECT_DIR, ".env")
+ENV_LOCK = threading.RLock()
 CONTROL_URL = os.getenv("MEOWHOME_CONTROL_URL", "http://control:8765").rstrip("/")
 CONTROL_TOKEN_FILE = os.getenv("MEOWHOME_CONTROL_TOKEN_FILE", "/run/secrets/meowhome-control-token")
 AUDIT_LOG = os.path.join(PROJECT_DIR, "state", "control-audit.jsonl")
@@ -90,6 +99,18 @@ BOOL_KEYS = {
 
 ALLOWED_ACME = {"dns", "http"}
 FTP_USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+HOSTING_ID_RE = re.compile(r"[0-9a-f]{32}")
+HOSTING_FTP_SITE_FORM = "/hosting/ftp-account-sites"
+HOSTING_FTP_RESERVE_FORM = "/hosting/ftp-resource-reserve"
+HOSTING_FTP_CREATE_FORM = "/hosting/ftp-account-create"
+HOSTING_FTP_ENABLE_FORM = "/hosting/ftp-account-enable"
+HOSTING_FTP_DISABLE_FORM = "/hosting/ftp-account-disable"
+HOSTING_FTP_PASSWORD_FORM = "/hosting/ftp-account-passwd"
+HOSTING_FTP_FORMS = {
+    HOSTING_FTP_SITE_FORM, HOSTING_FTP_RESERVE_FORM, HOSTING_FTP_CREATE_FORM,
+    HOSTING_FTP_ENABLE_FORM, HOSTING_FTP_DISABLE_FORM, HOSTING_FTP_PASSWORD_FORM,
+}
+HOSTING_FTP_FORM_MAX_BYTES = 8192
 ALLOWED_CONTAINERS = {
     "meowhome_apache",
     "meowhome_php",
@@ -101,8 +122,8 @@ ALLOWED_CONTAINERS = {
     "meowhome_ui",
 }
 RUNTIME_SERVICES = ["web", "php", "mariadb", "phpmyadmin", "certbot", "dns_updater", "ftp"]
-HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 DATABASE_NAME_RE = re.compile(r"^[A-Za-z0-9_$-]{1,64}$")
+DATABASE_PASSWORD_RE = re.compile(r"[A-Za-z0-9_-]{20,128}")
 
 security = HTTPBasic()
 templates = Jinja2Templates(directory=str(pathlib.Path(__file__).parent / "templates"))
@@ -135,7 +156,19 @@ templates.env.globals["csrf_token"] = csrf_token_for_request
 @app.middleware("http")
 async def security_headers_and_csrf_cookie(request: Request, call_next):
     _csrf_cookie_value(request)
-    response = await call_next(request)
+    response = None
+    if request.method == "POST" and request.url.path in HOSTING_FTP_FORMS:
+        # FastAPI parses Form fields before dependencies run. The browser sends
+        # this form URL-encoded with a known length (at most 100 site IDs).
+        content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        length = request.headers.get("content-length", "")
+        if content_type != "application/x-www-form-urlencoded":
+            response = render_text_page("FTP-Konten der Kunden", "Ungültiges Formularformat.", status_code=415)
+        elif ("transfer-encoding" in request.headers or not re.fullmatch(r"[0-9]{1,4}", length)
+              or int(length) > HOSTING_FTP_FORM_MAX_BYTES):
+            response = render_text_page("FTP-Konten der Kunden", "Ungültige Formulargröße.", status_code=413)
+    if response is None:
+        response = await call_next(request)
     if getattr(request.state, "csrf_set_cookie", False):
         response.set_cookie(CSRF_COOKIE, request.state.csrf_cookie, httponly=True, samesite="strict", secure=request.url.scheme == "https", path="/")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -166,7 +199,7 @@ def require_csrf(request: Request, csrf_token: str = Form(...)) -> None:
     if not _same_origin_request(request):
         raise HTTPException(status_code=403, detail="CSRF origin check failed")
     expected = csrf_token_for_request(request)
-    if not secrets.compare_digest(csrf_token or "", expected):
+    if not csrf_token.isascii() or not secrets.compare_digest(csrf_token, expected):
         raise HTTPException(status_code=403, detail="CSRF token invalid")
 
 
@@ -437,15 +470,10 @@ def ensure_vhost_control_plane_metadata() -> None:
         raise HTTPException(status_code=500, detail=detail)
 
 def validate_vhost_managed_dependencies(content: str) -> Optional[str]:
-    for match in re.finditer(r"(?mi)^\s*SSLCACertificateFile\s+[\"']?([^\"'\s]+)", content or ""):
-        apache_path = match.group(1)
-        host_path: Optional[pathlib.Path] = None
-        if apache_path.startswith("/etc/apache2/snippets/"):
-            host_path = pathlib.Path(PROJECT_DIR) / "apache/snippets" / apache_path.rsplit("/", 1)[-1]
-        elif apache_path.startswith("/etc/letsencrypt/"):
-            host_path = pathlib.Path(PROJECT_DIR) / "letsencrypt" / apache_path[len("/etc/letsencrypt/"):]
-        if host_path is not None and (not host_path.is_file() or host_path.stat().st_size == 0):
-            return f"Managed Apache dependency is missing or empty: {apache_path} (host: {host_path})"
+    try:
+        validate_dependencies(pathlib.Path(PROJECT_DIR), content or "")
+    except vhost_names.VhostPolicyError as exc:
+        return str(exc)
     return None
 
 
@@ -498,55 +526,122 @@ def sanitize_backup_name(name: str) -> str:
 
 
 def env_read_raw() -> List[str]:
-    if not os.path.exists(ENV_PATH):
-        return []
-    return pathlib.Path(ENV_PATH).read_text(encoding="utf-8", errors="replace").splitlines(True)
+    with ENV_LOCK:
+        try:
+            with locked_env_file(pathlib.Path(ENV_PATH)) as source:
+                return _env_lines(source.read())
+        except FileNotFoundError:
+            return []
 
 
-def env_parse(lines: List[str]) -> Dict[str, str]:
-    data: Dict[str, str] = {}
-    for line in lines:
-        s = line.strip()
-        if not s or s.startswith("#") or "=" not in s:
-            continue
-        k, v = s.split("=", 1)
-        data[k.strip()] = v.strip()
-    return data
+def _env_lines(content: bytes) -> List[str]:
+    return io.StringIO(content.decode("utf-8", errors="surrogateescape"), newline="\n").readlines()
+
+
+def _env_assignments(content: bytes, keys: Tuple[str, ...], *, editing: bool = True) -> Dict[str, List[EnvAssignment]]:
+    try:
+        return env_assignments(content, keys, allow_shared_lines=not editing, ignore_unsupported=not editing)
+    except EnginePolicyError:
+        raise HTTPException(status_code=409, detail="Die Konfiguration enthält eine nicht unterstützte Zuweisung.") from None
+
+
+def env_parse(lines: List[str], keys: Tuple[str, ...] = (*SETUP_KEYS, "MEOWHOME_PORTAL_VHOST")) -> Dict[str, str]:
+    content = "".join(lines).encode("utf-8", errors="surrogateescape")
+    return {key: assignments[-1].value
+            for key, assignments in _env_assignments(content, keys, editing=False).items()}
 
 
 def env_set_values(lines: List[str], updates: Dict[str, str]) -> List[str]:
-    # Preserve comments/order while collapsing duplicate assignments for keys
-    # managed by this form. One key -> one effective source of truth.
-    existing_keys = set()
-    out: List[str] = []
+    if any(any(c in value for c in "\n\r\0") for value in updates.values()):
+        raise HTTPException(status_code=400, detail="Konfigurationswerte müssen einzeilig sein.")
+    encoded = [line.encode("utf-8", errors="surrogateescape") for line in lines]
+    content = b"".join(encoded)
+    assignments = _env_assignments(content, tuple(updates))
+    offsets = [0]
+    for line in encoded:
+        offsets.append(offsets[-1] + len(line))
+    # Whole-line deletions are safe only for duplicates on dedicated lines.
+    # The first assignment keeps its original prefix, comment and line ending.
+    edits = []
+    for key, occurrences in assignments.items():
+        first, *duplicates = occurrences
+        start, end = first.span
+        value = dotenv_literal(updates[key]).encode("utf-8")
+        suffix = content[end:offsets[first.line + 1]]
+        if suffix.decode("utf-8").lstrip().startswith("#"):
+            comment_spacing = suffix[:suffix.index(b"#")]
+            # Compose strips comments from unquoted values after an ASCII space.
+            if not value:
+                value = b"''"
+            elif not comment_spacing.endswith(b" "):
+                end += len(comment_spacing)
+                value += comment_spacing + b" "
+        edits.append((start, end, value))
+        for duplicate in duplicates:
+            edits.append((offsets[duplicate.line], offsets[duplicate.line + 1], b""))
+    for start, end, value in sorted(edits, reverse=True):
+        content = content[:start] + value + content[end:]
 
-    for line in lines:
-        if "=" in line and not line.lstrip().startswith("#"):
-            k = line.split("=", 1)[0].strip()
-            if k in updates:
-                if k not in existing_keys:
-                    out.append(f"{k}={updates[k]}\n")
-                    existing_keys.add(k)
-                continue
-        out.append(line)
-
-    # fehlende Keys anhaengen
-    missing = [k for k in updates.keys() if k not in existing_keys]
+    missing = [key for key in updates if key not in assignments]
     if missing:
-        if out and not out[-1].endswith("\n"):
-            out[-1] = out[-1] + "\n"
-        out.append("\n# Added by MeowHome UI Setup\n")
-        for k in missing:
-            out.append(f"{k}={updates[k]}\n")
+        ending = b"\r\n" if b"\r\n" in content else b"\n"
+        if content and not content.endswith(b"\n"):
+            content += ending
+        content += ending + b"# Added by MeowHome UI Setup" + ending
+        content += b"".join(f"{key}={dotenv_literal(updates[key])}".encode("utf-8") + ending for key in missing)
+    written = _env_assignments(content, tuple(updates))
+    if written.keys() != updates.keys() or any(len(occurrences) != 1 for occurrences in written.values()):
+        raise HTTPException(status_code=409, detail="Die Konfiguration enthält eine nicht unterstützte Zuweisung.")
+    return _env_lines(content)
 
-    return out
+
+def _env_source() -> pathlib.Path:
+    source = pathlib.Path(ENV_PATH)
+    if not stat.S_ISREG(source.lstat().st_mode):
+        raise HTTPException(status_code=409, detail="Konfiguration muss eine reguläre Datei sein")
+    return source
 
 
-def env_backup_file() -> Optional[str]:
-    bak = backup_file(ENV_PATH)
-    if bak:
-        set_host_file_metadata(pathlib.Path(bak), 0o600)
-    return bak
+def _env_backup(source: pathlib.Path, content: bytes) -> str:
+    fd, name = tempfile.mkstemp(prefix=source.name + ".bak.", dir=source.parent)
+    backup = pathlib.Path(name)
+    try:
+        with os.fdopen(fd, "wb") as target:
+            # mkstemp already creates mode 0600, before any secret is copied.
+            set_host_file_metadata(backup, 0o600)
+            target.write(content)
+            target.flush()
+            os.fsync(target.fileno())
+        return name
+    except BaseException:
+        backup.unlink(missing_ok=True)
+        raise
+
+
+def env_backup_file() -> str:
+    """Protected unique recovery copy; file-bind siblings live only in the UI container."""
+    with ENV_LOCK:
+        source = _env_source()
+        with locked_env_file(source) as handle:
+            return _env_backup(source, handle.read())
+
+
+def env_update_values(updates: Dict[str, str], *, expected: Dict[str, str] | None = None) -> Tuple[List[str], str]:
+    """Serialize cooperating readers and writers on the existing file-bind inode."""
+    with ENV_LOCK:
+        source = _env_source()
+        with locked_env_file(source, write=True) as handle:
+            content = handle.read()
+            if expected is not None:
+                actual = env_parse(_env_lines(content), tuple(expected))
+                if any(actual.get(key, "") != value for key, value in expected.items()):
+                    raise HTTPException(409, "Die Einstellungen wurden zwischenzeitlich geändert. Seite neu laden.")
+            updated = env_set_values(_env_lines(content), updates)
+            backup = _env_backup(source, content)
+            set_host_file_metadata(source, 0o600)
+            replace_locked_env(handle, content, "".join(updated).encode("utf-8", errors="surrogateescape"))
+            return updated, backup
+
 
 
 def normalize_bool(val: str) -> str:
@@ -628,10 +723,10 @@ def cert_status_for_domains(domains_csv: str) -> List[Dict[str, Any]]:
 
 
 def validate_hostname(value: str, field: str = "Domain") -> str:
-    host = (value or "").strip().lower().rstrip(".")
-    if not HOSTNAME_RE.fullmatch(host):
-        raise HTTPException(status_code=400, detail=f"{field} ist ungueltig: {value}")
-    return host
+    try:
+        return vhost_names.normalize_hostname(value)
+    except vhost_names.VhostPolicyError as exc:
+        raise HTTPException(status_code=exc.status, detail=f"{field} ist ungueltig: {value}") from exc
 
 
 def validate_aliases(value: str) -> List[str]:
@@ -702,30 +797,17 @@ def vhost_revision(path: pathlib.Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def vhost_check_names(content: str, current_file: str = "") -> None:
-    if not content or "\x00" in content or len(content.encode("utf-8")) > 131072:
-        raise HTTPException(status_code=400, detail="VHost darf maximal 128 KiB enthalten")
-    names = re.findall(r"(?mi)^\s*ServerName\s+([^\s#]+)", content)
-    if not names or len({x.lower() for x in names}) != 1:
-        raise HTTPException(status_code=400, detail="Uneindeutiger ServerName")
-    host = validate_hostname(names[0])
-    aliases = re.findall(r"(?mi)^\s*ServerAlias\s+([^\r\n#]+)", content)
-    selected = []
-    wildcards = {x.lower() for line in aliases for x in line.split() if '*' in x or '?' in x}
-    if wildcards:
-        prior = pathlib.Path(VHOST_DIR) / current_file if current_file else None
-        if not prior or not prior.is_file() or prior.is_symlink():
-            raise HTTPException(status_code=400, detail="Neue Wildcards nicht im geführten Editor")
-        prior_names = re.findall(r"(?mi)^\s*ServerAlias\s+([^\r\n#]+)", prior.read_text(encoding="utf-8"))
-        prior_wc = {x.lower() for line in prior_names for x in line.split() if '*' in x or '?' in x}
-        if wildcards != prior_wc:
-            raise HTTPException(status_code=400, detail="Wildcard-Änderungen nur manuell")
-    for line in aliases:
-        for name in line.split():
-            if '*' in name or '?' in name: continue
-            val=validate_hostname(name, "ServerAlias")
-            if val!=host and val not in selected: selected.append(val)
-    site_name_conflicts(host, selected, current_file=current_file)
+def vhost_check_names(content: str, current_file: str) -> None:
+    prior = pathlib.Path(VHOST_DIR) / current_file if current_file else None
+    before = prior.read_text(encoding="utf-8") if prior and prior.is_file() and not prior.is_symlink() else None
+    try:
+        vhost_names.validate_change(before, content)
+        project = pathlib.Path(PROJECT_DIR)
+        inventory = combined_inventory(project, vhost_dir=VHOST_DIR,
+            replacement=(current_file, content))
+        vhost_names.assert_no_conflicts(inventory)
+    except vhost_names.VhostPolicyError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
 
 
 def vhost_apply_transaction(file: str, revision: str, proposed: Optional[str], actor: str, action: str) -> None:
@@ -737,40 +819,19 @@ def vhost_apply_transaction(file: str, revision: str, proposed: Optional[str], a
         raise HTTPException(status_code=409, detail="VHost zwischenzeitlich geändert; bitte neu laden")
     if proposed is None and actual=="new":
         raise HTTPException(status_code=404, detail="VHost nicht gefunden")
-    if proposed is not None:
-        vhost_check_names(proposed, current_file=file if actual!="new" else "")
-        dep=validate_vhost_managed_dependencies(proposed)
-        if dep: raise HTTPException(status_code=400, detail=dep)
     before=path.read_bytes() if actual!="new" else None
     if before is not None and proposed is not None and before==proposed.encode("utf-8"): return
-    ensure_vhost_control_plane_metadata()
-    if vhost_revision(path)!=revision:
-        raise HTTPException(status_code=409, detail="VHost gleichzeitig geändert")
-    backup=backup_file(str(path)) if before is not None else None
-    if before is not None and (not backup or not pathlib.Path(backup).is_file()):
-        raise HTTPException(status_code=500, detail="VHost-Sicherung fehlgeschlagen")
-    def rollback():
-        try:
-            if before is None: path.unlink(missing_ok=True)
-            else:
-                path.write_bytes(pathlib.Path(backup).read_bytes())
-                set_host_file_metadata(path, 0o664)
-            return bool(apache_test_and_reload().get("ok"))
-        except Exception: return False
     try:
-        if proposed is None: path.unlink()
-        else: safe_write_file(str(path), proposed, mode=0o664)
-        result=apache_test_and_reload()
-    except Exception:
-        restored=rollback()
-        audit_event(actor,action,file,False)
-        raise HTTPException(status_code=500, detail="Operation fehlgeschlagen; Rückfall: "+("OK" if restored else "FEHLGESCHLAGEN"))
+        result = control_request("POST", "/v1/vhost-apply",
+            {"file": file, "revision": revision, "content": proposed}, timeout=180)
+    except HTTPException:
+        audit_event(actor, action, file, False)
+        raise
     if not result.get("ok"):
-        restored=rollback()
-        audit_event(actor,action,file,False)
-        raise HTTPException(status_code=400 if restored else 500,
-                            detail="Apache hat Änderung abgelehnt; Rückfall: "+("OK" if restored else "FEHLGESCHLAGEN"))
-    audit_event(actor,action,file,True)
+        audit_event(actor, action, file, False)
+        raise HTTPException(status_code=int(result.get("status", 400)), detail=result.get("error") or "VHost konnte nicht angewendet werden")
+    if result.get("changed", True):
+        audit_event(actor, action, file, True)
 
 
 def site_record(host: str) -> Dict[str, Any]:
@@ -835,17 +896,13 @@ def generate_site_vhost(host: str, aliases: List[str], kind: str, php: bool, pro
 
 def site_name_conflicts(host: str, aliases: List[str], current_file: str = "") -> None:
     """Reject duplicate Apache host identities across all known VHosts."""
-    requested = {host, *aliases}
-    for existing in site_inventory():
-        if existing.get("file") == current_file:
-            continue
-        used = {str(existing.get("host", "")).lower(), *(str(a).lower() for a in existing.get("aliases", []))}
-        conflicts = sorted(name for name in requested if any(
-            name == assigned or (("*" in assigned or "?" in assigned) and fnmatch.fnmatchcase(name, assigned))
-            for assigned in used
-        ))
-        if conflicts:
-            raise HTTPException(status_code=409, detail="Hostname bereits in anderem VHost konfiguriert: " + ", ".join(conflicts))
+    replacement = (current_file, None) if current_file else None
+    try:
+        inventory = combined_inventory(pathlib.Path(PROJECT_DIR), vhost_dir=VHOST_DIR, replacement=replacement)
+        inventory["<proposed>"] = tuple([host, *aliases])
+        vhost_names.assert_no_conflicts(inventory)
+    except vhost_names.VhostPolicyError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
 
 
 def selected_site_certificate(host: str, aliases: List[str], selection: str, existing: str = "") -> str:
@@ -904,21 +961,408 @@ def mask_value(key: str, value: str) -> str:
     return value
 
 
+def portal_vhost_choices() -> List[str]:
+    """Offer only verified generator-owned, unambiguous Apache identities."""
+    try:
+        inventory = combined_inventory(pathlib.Path(PROJECT_DIR), vhost_dir=VHOST_DIR)
+        vhost_names.assert_no_conflicts(inventory)
+    except (vhost_names.VhostPolicyError, OSError):
+        return []
+    choices = []
+    for site in site_inventory():
+        path = pathlib.Path(VHOST_DIR) / site["file"]
+        if path.is_symlink() or not path.is_file() or not site_is_generated(site):
+            continue
+        names = inventory.get(site["file"], ())
+        if any("*" in name or "?" in name for name in names):
+            continue
+        if site["host"] in names:
+            choices.append(site["host"])
+    return sorted(set(choices))
+
+
+@app.post("/hosting/portal-vhost")
+def portal_vhost_save(host: str = Form(""), user: str = Depends(require_auth),
+                      _csrf: None = Depends(require_csrf)):
+    host = validate_hostname(host, "Portal-VHost") if host.strip() else ""
+    if host and host not in portal_vhost_choices():
+        raise HTTPException(status_code=409, detail="Portal-VHost ist nicht mehr eindeutig verfügbar. Auswahl neu laden.")
+    env_update_values({"MEOWHOME_PORTAL_VHOST": host})
+    audit_event(user, "portal_vhost_save", host or "none", True)
+    return RedirectResponse("/", status_code=303)
+
+
+@app.post("/hosting/enable-multi")
+def hosting_enable_multi(engine_id: str = Form(""), confirm: str = Form(""),
+                         user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    title = "Mehrkundenmodus aktivieren"
+    if confirm != "yes" or not ENGINE_ID_RE.fullmatch(engine_id):
+        audit_event(user, "hosting_enable_multi", "multi", False)
+        return render_text_page(title, "Bitte die aktuelle Docker-Engine in der Übersicht bestätigen.",
+                                status_code=400)
+    try:
+        result = control_request("POST", "/v1/hosting/enable-multi", {"engine_id": engine_id}, timeout=30)
+    except HTTPException:
+        audit_event(user, "hosting_enable_multi", "multi", False)
+        return render_text_page(title, "Der neue Modus konnte nicht bestätigt werden. Bitte die Übersicht neu laden.",
+                                status_code=503)
+    success = result.get("ok") is True
+    audit_event(user, "hosting_enable_multi", "multi", success)
+    if not success:
+        return render_text_page(title, "Die Aktivierung wurde abgelehnt. Bitte Modus und Docker-Engine in der Übersicht prüfen.",
+                                status_code=409)
+    return RedirectResponse("/", status_code=303)
+
+
+def hosting_mode_snapshot() -> Dict[str, Any]:
+    try:
+        response = control_request("GET", "/v1/hosting/mode", timeout=15)
+    except HTTPException:
+        return {}
+    result = response.get("result")
+    if response.get("ok") is not True or not isinstance(result, dict):
+        return {}
+    mode = result.get("mode")
+    if mode not in ("single", "multi"):
+        return {}
+
+    engine = result.get("selected_engine")
+    engine_id = engine.get("id") if isinstance(engine, dict) else None
+    engine_id = engine_id if isinstance(engine_id, str) and ENGINE_ID_RE.fullmatch(engine_id) else ""
+    engine_matches = result.get("engine_matches") is True
+    desktop = bool(engine_id) and engine.get("desktop") is True
+    pin = result.get("engine_id")
+    return {
+        "mode": mode,
+        "engine_id": engine_id,
+        "engine_matches": engine_matches,
+        "can_enable": mode == "single" and desktop and (pin == "" or (pin == engine_id and engine_matches)),
+    }
+
+
+@app.get("/hosting/customers", response_class=HTMLResponse)
+def hosting_customers(request: Request, user: str = Depends(require_auth)):
+    overview = control_request("GET", "/v1/hosting/customers")
+    if not overview.get("ok"):
+        return render_text_page("Kundenverwaltung", "Prüfe den Mehrkundenmodus und den Control-Dienst.", "/", status_code=409)
+    return templates.TemplateResponse(request, "customers.html", {
+        "user": user, "overview": overview, "creation_key": secrets.token_hex(16),
+        "limits": env_parse(env_read_raw(), tuple(CAPACITY_LIMITS)),
+    })
+
+
+@app.post("/hosting/capacity")
+def hosting_save_capacity(storage_budget_mib: str = Form(""), runtime_slots: str = Form(""),
+                         previous_storage: str = Form(""), previous_slots: str = Form(""),
+                         user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    fields = {"MEOWHOME_CUSTOMER_STORAGE_BUDGET_MIB": storage_budget_mib,
+              "MEOWHOME_CUSTOMER_RUNTIME_SLOTS": runtime_slots}
+    try:
+        for key, value in fields.items():
+            capacity_limit(key, value)
+    except StoreError:
+        raise HTTPException(400, f"Eine Grenze muss leer sein oder eine ganze Zahl zwischen 1 und {CAPACITY_LIMITS[key]} enthalten.") from None
+    env_update_values(fields, expected={"MEOWHOME_HOSTING_MODE": "multi",
+                                        "MEOWHOME_CUSTOMER_STORAGE_BUDGET_MIB": previous_storage,
+                                        "MEOWHOME_CUSTOMER_RUNTIME_SLOTS": previous_slots})
+    audit_event(user, "hosting_capacity_save", "project", True)
+    return RedirectResponse("/hosting/customers", status_code=303)
+
+
+def customer_change_result(path: str, fields: dict, user: str, action: str, target: str):
+    result = control_request("POST", path, fields)
+    audit_event(user, action, target, result.get("ok") is True)
+    if not result.get("ok"):
+        return render_text_page("Kundenverwaltung", result.get("error") or "Änderung konnte nicht bestätigt werden.",
+                                "/hosting/customers", status_code=409)
+    return RedirectResponse("/hosting/customers", status_code=303)
+
+
+@app.post("/hosting/customers")
+def hosting_create_customer(name: str = Form(...), customer_id: str = Form(...),
+                            user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    if not HOSTING_ID_RE.fullmatch(customer_id):
+        raise HTTPException(400, "Ungültiges Kundenformular.")
+    return customer_change_result("/v1/hosting/customers", {"name": name, "customer_id": customer_id},
+                                  user, "hosting_customer_create", customer_id)
+
+
+@app.get("/hosting/customer-status", response_class=HTMLResponse)
+def hosting_customer_status(request: Request, customer_id: str, user: str = Depends(require_auth)):
+    if not HOSTING_ID_RE.fullmatch(customer_id):
+        raise HTTPException(400, "Ungültige Kunden-ID.")
+    response = control_request("GET", "/v1/hosting/customer-status?customer_id=" + customer_id)
+    if not response.get("ok"):
+        return render_text_page("Kundensperre", "Kundenstatus konnte nicht gelesen werden.", "/hosting/customers", 409)
+    return templates.TemplateResponse(request, "customer_status.html", {
+        "user": user, "customer": response["result"], "storage_request_id": secrets.token_hex(16),
+        "min_mib": MIN_SIZE // MIB, "max_mib": MAX_SIZE // MIB, "mib": MIB,
+        "min_inodes": MIN_INODES, "max_inodes": MAX_INODES,
+    })
+
+
+@app.post("/hosting/storage-reserve")
+def hosting_reserve_storage(customer_id: str = Form(...), request_id: str = Form(...), revision: int = Form(...),
+                            size_mib: int = Form(...), inode_limit: int = Form(...),
+                            user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    if not HOSTING_ID_RE.fullmatch(customer_id):
+        raise HTTPException(400, "Ungültige Kunden-ID.")
+    back = "/hosting/customer-status?customer_id=" + customer_id
+    fields = {"customer_id": customer_id, "request_id": request_id, "revision": revision,
+              "size_mib": size_mib, "inode_limit": inode_limit}
+    result = control_request("POST", "/v1/hosting/storage-reserve", fields)
+    audit_event(user, "hosting_storage_reserve", customer_id, result.get("ok") is True)
+    if result.get("reason") == "inode_geometry":
+        return render_text_page("Speicherreservierung",
+                                "Diese Anzahl von Dateien und Verzeichnissen passt nicht zur gewählten Speichergröße. "
+                                "Bitte eine andere Kombination wählen.", back, 400)
+    if not result.get("ok"):
+        return render_text_page("Speicherreservierung",
+                                "Reservierung abgelehnt. Kundenstatus, Eingaben und freies Projektbudget prüfen.",
+                                back, 409)
+    return RedirectResponse(back, status_code=303)
+
+
+@app.post("/hosting/storage-prepare")
+def hosting_prepare_storage(customer_id: str = Form(...), storage_id: str = Form(...),
+                            user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    if not HOSTING_ID_RE.fullmatch(customer_id) or not HOSTING_ID_RE.fullmatch(storage_id):
+        raise HTTPException(400, "Ungültige Speicherreservierung.")
+    back = "/hosting/customer-status?customer_id=" + customer_id
+    try:
+        result = control_request("POST", "/v1/hosting/storage-prepare",
+                                 {"customer_id": customer_id, "storage_id": storage_id}, timeout=2010)
+    except HTTPException:
+        audit_event(user, "hosting_storage_prepare", customer_id, False)
+        return render_text_page("Kundenspeicher", "Antwort ausgeblieben. Du kannst dieselbe Vorbereitung wiederholen.", back, 503)
+    audit_event(user, "hosting_storage_prepare", customer_id, result.get("ok") is True)
+    if not result.get("ok"):
+        return render_text_page("Kundenspeicher", "Vorbereitung nicht bestätigt. Prüfe den Kundenstatus, "
+                                "die Docker-Engine und den freien Speicherplatz.", back, 409)
+    return render_text_page("Kundenspeicher", f"Dateisystem geprüft. Größe: {result['size_bytes'] // MIB} MiB. "
+                            f"Anzahl Inodes: {result['inode_count']}.", back)
+
+
+@app.post("/hosting/customer-suspend")
+def hosting_suspend_customer(customer_id: str = Form(...), revision: int = Form(...),
+                             user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    if not HOSTING_ID_RE.fullmatch(customer_id) or revision < 1:
+        raise HTTPException(400, "Ungültiger Sperrauftrag.")
+    back = "/hosting/customer-status?customer_id=" + customer_id
+    try:
+        result = control_request("POST", "/v1/hosting/customer-suspend",
+                                 {"customer_id": customer_id, "revision": revision}, timeout=370)
+    except HTTPException:
+        audit_event(user, "hosting_customer_suspend", customer_id, False)
+        return render_text_page("Kundensperre", "Antwort ausgeblieben. Aktuellen Kundenstatus abrufen.", back, 503)
+    audit_event(user, "hosting_customer_suspend", customer_id, result.get("ok") is True)
+    if not result.get("ok"):
+        state = result.get("result") or {}
+        if (state.get("stop") or {}).get("state") == "pending":
+            message = "Kundenzugang gesperrt. Der Dienststopp steht aus. Im Kundenstatus kannst du ihn wiederholen."
+        else:
+            message = "Sperrauftrag nicht bestätigt. Aktuellen Kundenstatus abrufen."
+        return render_text_page("Kundensperre", message, back, 409)
+    return RedirectResponse(back, status_code=303)
+
+
+@app.post("/hosting/migrate")
+def hosting_migrate(user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    return customer_change_result("/v1/hosting/migrate", {}, user, "hosting_migrate", "registry")
+
+
+@app.post("/hosting/domains-enable")
+def hosting_domains_enable(user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    overview = control_request("GET", "/v1/hosting/customers")
+    if not overview.get("ok") or not overview.get("customers"):
+        raise HTTPException(409, "Zuerst einen Kunden anlegen und das Register prüfen.")
+    env_update_values({"MEOWHOME_CUSTOMER_DOMAINS_ENABLED": "1"})
+    audit_event(user, "hosting_domains_enable", "registry", True)
+    return RedirectResponse("/hosting/customers", status_code=303)
+
+
+@app.post("/hosting/sites")
+def hosting_create_site(customer_id: str = Form(...), hostnames: str = Form(...),
+                        user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    if not HOSTING_ID_RE.fullmatch(customer_id):
+        raise HTTPException(400, "Ungültiger Kunde.")
+    names = [validate_hostname(n) for n in re.split(r"[,\s]+", hostnames.strip())]
+    return customer_change_result("/v1/hosting/sites", {"customer_id": customer_id, "hostnames": names},
+                                  user, "hosting_site_create", customer_id)
+
+
+@app.post("/hosting/site-domains")
+def hosting_change_domains(site_id: str = Form(...), revision: int = Form(...), hostnames: str = Form(...),
+                           user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    if not HOSTING_ID_RE.fullmatch(site_id):
+        raise HTTPException(400, "Ungültige Website.")
+    names = [validate_hostname(n) for n in re.split(r"[,\s]+", hostnames.strip())]
+    return customer_change_result("/v1/hosting/site-domains", {"site_id": site_id, "revision": revision, "hostnames": names},
+                                  user, "hosting_site_domains", site_id)
+
+
+@app.get("/hosting/ftp-accounts", response_class=HTMLResponse)
+def hosting_ftp_accounts(request: Request, customer_id: str = "", user: str = Depends(require_auth)):
+    title = "FTP-Konten der Kunden"
+    if customer_id and not HOSTING_ID_RE.fullmatch(customer_id):
+        raise HTTPException(status_code=400, detail="Ungültige Kunden-ID.")
+    try:
+        listing = control_request("GET", "/v1/hosting/ftp-accounts")
+        if not listing.get("ok"):
+            raise HTTPException(503)
+        customers = sorted(listing["result"], key=lambda row: (row["display_name"].casefold(), row["id"]))
+        selected = customer_id or (customers[0]["id"] if customers else "")
+        selected_customer = next((row for row in customers if row["id"] == selected), None)
+        if selected and selected_customer is None:
+            return render_text_page(title, "Der ausgewählte Kunde wurde nicht gefunden.", status_code=404)
+        inventory = None
+        if selected:
+            response = control_request("GET", "/v1/hosting/ftp-accounts?customer_id=" + selected)
+            if not response.get("ok"):
+                raise HTTPException(503)
+            inventory = response["result"]
+    except HTTPException:
+        return render_text_page(title, "Die Kontenübersicht ist nicht verfügbar. Prüfe Mehrkundenmodus, Kundenregister und Control-Dienst.",
+                                status_code=503)
+    return templates.TemplateResponse(request, "hosting_ftp.html", {
+        "title": title, "customers": customers, "selected": selected, "inventory": inventory, "user": user,
+        "suspended": selected_customer is not None and selected_customer["status"] == "suspended",
+        "reservation_key": secrets.token_hex(16),
+    })
+
+
+def hosting_ftp_back(customer_id: str) -> str:
+    if not HOSTING_ID_RE.fullmatch(customer_id):
+        raise HTTPException(400, "Ungültige Kunden-ID.")
+    return "/hosting/ftp-accounts?customer_id=" + customer_id
+
+
+def valid_ftp_sites(site_ids: list[str]) -> bool:
+    return (1 <= len(site_ids) <= 100 and len(set(site_ids)) == len(site_ids)
+            and all(HOSTING_ID_RE.fullmatch(site_id) for site_id in site_ids))
+
+
+def valid_ftp_revision(revision: str) -> bool:
+    return bool(re.fullmatch(r"[1-9][0-9]{0,18}", revision) and int(revision) <= 2**63 - 1)
+
+
+def hosting_ftp_change(path: str, fields: dict, user: str, title: str, back: str, request: Request | None = None):
+    endpoint = path.removeprefix("/hosting/")
+    action = "hosting_" + endpoint.replace("-", "_")
+    target = fields.get("resource_id", fields["customer_id"])
+    try:
+        result = control_request("POST", "/v1/hosting/" + endpoint, fields)
+    except HTTPException:
+        audit_event(user, action, target, False)
+        if request is not None:
+            return templates.TemplateResponse(request, "hosting_ftp.html", {
+                "title": title, "user": user, "selected": fields["customer_id"], "back": back,
+                "reservation_key": fields["request_id"], "retry_reservation": True,
+            }, status_code=503)
+        return render_text_page(title, "Die Änderung konnte nicht bestätigt werden. Lade die Kontenübersicht neu.",
+                                back, status_code=503)
+    success = result.get("ok") is True
+    audit_event(user, action, target, success)
+    if not success:
+        return render_text_page(title, "Die Änderung wurde abgelehnt. Lade die Kontenübersicht neu und prüfe die Eingaben.",
+                                back, status_code=409)
+    return RedirectResponse(back, status_code=303)
+
+
+@app.post(HOSTING_FTP_RESERVE_FORM)
+def hosting_ftp_reserve(request: Request, customer_id: str = Form(""), request_id: str = Form(""),
+                        user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    title = "FTP-Ressource reservieren"
+    back = hosting_ftp_back(customer_id)
+    if not HOSTING_ID_RE.fullmatch(request_id):
+        return render_text_page(title, "Ungültiges Reservierungsformular.", back, status_code=400)
+    return hosting_ftp_change(HOSTING_FTP_RESERVE_FORM, {"customer_id": customer_id, "request_id": request_id},
+                              user, title, back, request)
+
+
+@app.post(HOSTING_FTP_CREATE_FORM)
+def hosting_ftp_create(customer_id: str = Form(""), resource_id: str = Form(""), username: str = Form(""),
+                       password: str = Form(""), site_ids: list[str] = Form([]),
+                       user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    title = "FTP-Konto anlegen"
+    back = hosting_ftp_back(customer_id)
+    if (not HOSTING_ID_RE.fullmatch(resource_id) or not FTP_USERNAME_RE.fullmatch(username)
+            or not password or not valid_ftp_sites(site_ids)):
+        return render_text_page(title, "Wähle eine Reservierung und 1 bis 100 verschiedene Websites. "
+                                "Gib einen gültigen Benutzernamen und ein Passwort ein.", back, status_code=400)
+    return hosting_ftp_change(HOSTING_FTP_CREATE_FORM, {
+        "customer_id": customer_id, "resource_id": resource_id, "username": username,
+        "password": password, "site_ids": site_ids,
+    }, user, title, back)
+
+
+@app.post(HOSTING_FTP_ENABLE_FORM)
+@app.post(HOSTING_FTP_DISABLE_FORM)
+def hosting_ftp_login(request: Request, customer_id: str = Form(""), resource_id: str = Form(""),
+                      revision: str = Form(""), user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    path = request.scope["route"].path
+    title = "FTP-Anmeldung freigeben" if path == HOSTING_FTP_ENABLE_FORM else "FTP-Anmeldung sperren"
+    back = hosting_ftp_back(customer_id)
+    if not HOSTING_ID_RE.fullmatch(resource_id) or not valid_ftp_revision(revision):
+        return render_text_page(title, "Ungültiges Kontoformular. Lade die Kontenübersicht neu.", back, status_code=400)
+    return hosting_ftp_change(path, {
+        "customer_id": customer_id, "resource_id": resource_id, "revision": int(revision),
+    }, user, title, back)
+
+
+@app.post(HOSTING_FTP_PASSWORD_FORM)
+def hosting_ftp_password(customer_id: str = Form(""), resource_id: str = Form(""), revision: str = Form(""),
+                         password: str = Form(""), user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    title = "FTP-Passwort ändern"
+    back = hosting_ftp_back(customer_id)
+    if not HOSTING_ID_RE.fullmatch(resource_id) or not valid_ftp_revision(revision) or not password:
+        return render_text_page(title, "Ungültiges Kontoformular. Lade die Kontenübersicht neu.", back, status_code=400)
+    return hosting_ftp_change(HOSTING_FTP_PASSWORD_FORM, {
+        "customer_id": customer_id, "resource_id": resource_id, "revision": int(revision), "password": password,
+    }, user, title, back)
+
+
+@app.post(HOSTING_FTP_SITE_FORM)
+def hosting_ftp_account_sites(customer_id: str = Form(""), resource_id: str = Form(""),
+                              revision: str = Form(""), site_ids: list[str] = Form([]),
+                              user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    title = "Website-Zugriff speichern"
+    if not HOSTING_ID_RE.fullmatch(customer_id):
+        return render_text_page(title, "Ungültige Kunden-ID.", "/hosting/ftp-accounts", status_code=400)
+    back = hosting_ftp_back(customer_id)
+    if not HOSTING_ID_RE.fullmatch(resource_id):
+        return render_text_page(title, "Ungültige FTP-Ressourcen-ID.", back, status_code=400)
+    action = "hosting_ftp_account_sites"
+    if not valid_ftp_revision(revision) or not valid_ftp_sites(site_ids):
+        audit_event(user, action, resource_id, False)
+        return render_text_page(title, "Wähle 1 bis 100 verschiedene Websites aus der aktuellen Kontenübersicht.",
+                                back, status_code=400)
+    return hosting_ftp_change(HOSTING_FTP_SITE_FORM, {
+        "customer_id": customer_id, "resource_id": resource_id, "revision": int(revision), "site_ids": site_ids,
+    }, user, title, back)
+
+
 @app.get("/", response_class=HTMLResponse)
 def dashboard(request: Request, user: str = Depends(require_auth)):
-    ping = control_request("GET", "/v1/ping", timeout=15)
-    containers_result = control_request("GET", "/v1/containers", timeout=20)
+    try:
+        ping = control_request("GET", "/v1/ping", timeout=15)
+        containers_result = control_request("GET", "/v1/containers", timeout=20)
+        databases_result = control_request("GET", "/v1/databases", timeout=20)
+        doctor = doctor_snapshot()
+    except HTTPException:
+        ping = containers_result = databases_result = {}
+        doctor = {"ok": False, "issues": [{"severity": "error", "code": "control_unavailable",
+                                         "message": "Systemzustand derzeit nicht abrufbar."}],
+                  "summary": {"warnings": 1}}
     containers = containers_result.get("containers", []) if containers_result.get("ok") else []
     certs = certificate_inventory()
     sites = enrich_sites(site_inventory(), certs)
-    databases_result = control_request("GET", "/v1/databases", timeout=20)
     databases = databases_result.get("databases", []) if databases_result.get("ok") else []
     try:
         ftp_users = ftp_state().get("users", [])
     except Exception:
         ftp_users = []
     backups = list_backups()
-    doctor = doctor_snapshot()
     return templates.TemplateResponse(request, "dashboard.html", {
         "request": request,
         "user": user,
@@ -930,6 +1374,9 @@ def dashboard(request: Request, user: str = Depends(require_auth)):
         "ftp_users": ftp_users,
         "backups": backups,
         "doctor": doctor,
+        "hosting_mode": hosting_mode_snapshot(),
+        "portal_vhosts": portal_vhost_choices(),
+        "portal_vhost": env_parse(env_read_raw()).get("MEOWHOME_PORTAL_VHOST", ""),
         "project_dir": PROJECT_DIR,
         "docker_ok": bool(ping.get("ok")),
         "docker_msg": ping.get("name") or ping.get("error") or "unavailable",
@@ -940,6 +1387,7 @@ def dashboard(request: Request, user: str = Depends(require_auth)):
 def container_action(
     name: str,
     action: str = Form(...),
+    return_to_health: bool = Form(False),
     user: str = Depends(require_auth),
     _csrf: None = Depends(require_csrf),
 ):
@@ -947,8 +1395,11 @@ def container_action(
     result = control_request("POST", "/v1/container-action", {"name": name, "action": action}, timeout=90)
     audit_event(user, "container_action", f"{name}:{action}", bool(result.get("ok")), str(result.get("error") or ""))
     if not result.get("ok"):
-        raise HTTPException(status_code=400, detail=result.get("error") or result.get("stderr") or "Container action failed")
-    return RedirectResponse(url="/", status_code=303)
+        message = result.get("error") or result.get("stderr") or "Container action failed"
+        if return_to_health:
+            return render_text_page("Container-Aktion fehlgeschlagen", message, back_url="/health", status_code=400)
+        raise HTTPException(status_code=400, detail=message)
+    return RedirectResponse(url="/health" if return_to_health else "/", status_code=303)
 
 
 @app.get("/container/{name}/logs", response_class=HTMLResponse)
@@ -996,8 +1447,23 @@ def health_page(request: Request, user: str = Depends(require_auth)):
         "docker_ok": bool(ping.get("ok")),
         "docker_msg": ping.get("name") or ping.get("error") or "unavailable",
         "containers": containers,
+        "containers_ok": bool(containers_result.get("ok")),
         "now": time.time(),
     })
+
+
+@app.get("/health/access-review", response_class=HTMLResponse)
+def access_review_page(request: Request, user: str = Depends(require_auth)):
+    try:
+        result = control_request("GET", "/v1/access-review", timeout=35)
+    except HTTPException:
+        result = {}
+    report = result.get("report") if result.get("ok") else None
+    return templates.TemplateResponse(request, "access_review.html", {
+        "request": request,
+        "user": user,
+        "report": report,
+    }, status_code=200 if report is not None else 503)
 
 
 # ----------------------------
@@ -1124,7 +1590,7 @@ def setup_save(
     HTTPS_PORT: str = Form("443"),
     PHPMYADMIN_BIND: str = Form("127.0.0.1"),
     PHPMYADMIN_PORT: str = Form("8080"),
-    FTP_BIND: str = Form("0.0.0.0"),
+    FTP_BIND: str = Form("127.0.0.1"),
     FTP_PORT: str = Form("21"),
     FTP_PASV_MIN: str = Form("21000"),
     FTP_PASV_MAX: str = Form("21010"),
@@ -1153,7 +1619,6 @@ def setup_save(
     MEOWHOME_UI_PASS: str = Form(""),
 ):
     global UI_USER, UI_PASS
-    lines = env_read_raw()
     updates: Dict[str, str] = {}
 
     # Validation / normalization
@@ -1171,8 +1636,9 @@ def setup_save(
         raise HTTPException(status_code=400, detail="FTP_PASV_MIN darf nicht groesser als FTP_PASV_MAX sein")
     updates["FTP_CERT_DOMAIN"] = (FTP_CERT_DOMAIN or "").strip().lower()
 
-    updates["DOMAINS"] = validate_domains(DOMAINS)
-    updates["LE_EMAIL"] = validate_email(LE_EMAIL)
+    needs_zones = normalize_bool(CERTBOT_ENABLED or "") == "true" or normalize_bool(DNS_UPDATER_ENABLED or "") == "true"
+    updates["DOMAINS"] = validate_domains(DOMAINS) if DOMAINS.strip() or needs_zones else ""
+    updates["LE_EMAIL"] = validate_email(LE_EMAIL) if LE_EMAIL.strip() or normalize_bool(CERTBOT_ENABLED or "") == "true" else ""
 
     acme = (ACME_CHALLENGE or "").strip().lower()
     if acme not in ALLOWED_ACME:
@@ -1193,25 +1659,25 @@ def setup_save(
     if CLOUDFLARE_API_TOKEN.strip():
         updates["CLOUDFLARE_API_TOKEN"] = CLOUDFLARE_API_TOKEN.strip()
 
-    if DB_ROOT_PASSWORD.strip():
-        updates["DB_ROOT_PASSWORD"] = DB_ROOT_PASSWORD.strip()
-    if DB_PASSWORD.strip():
-        updates["DB_PASSWORD"] = DB_PASSWORD.strip()
-
-    if DB_USER.strip():
-        updates["DB_USER"] = DB_USER.strip()
-    if DB_NAME.strip():
-        updates["DB_NAME"] = DB_NAME.strip()
+    submitted = {"DB_ROOT_PASSWORD": DB_ROOT_PASSWORD, "DB_PASSWORD": DB_PASSWORD,
+                 "DB_USER": DB_USER.strip(), "DB_NAME": DB_NAME.strip()}
+    current = env_parse(env_read_raw(), tuple(submitted))
+    changed = {key: value for key, value in submitted.items() if value and value != current.get(key)}
+    if changed:
+        check = control_request("POST", "/v1/database-settings-check", changed, timeout=45)
+        if check.get("ok") is not True:
+            audit_event(user, "database_settings_check", "mariadb", False)
+            raise HTTPException(409, "Die Datenbankeinstellungen konnten nicht bestätigt werden. "
+                                "Bei bestehender MariaDB müssen die eingegebenen Zugangsdaten bereits gültig sein.")
+        updates.update(changed)
     if MEOWHOME_UI_USER.strip():
         updates["MEOWHOME_UI_USER"] = MEOWHOME_UI_USER.strip()
     if MEOWHOME_UI_PASS.strip():
         updates["MEOWHOME_UI_PASS"] = MEOWHOME_UI_PASS.strip()
 
     # Backup + write
-    bak = env_backup_file()
-    new_lines = env_set_values(lines, updates)
-    pathlib.Path(ENV_PATH).write_text("".join(new_lines), encoding="utf-8")
-    set_host_file_metadata(pathlib.Path(ENV_PATH), 0o600)
+    expected = {key: current.get(key, "") for key in submitted} if changed else None
+    new_lines, bak = env_update_values(updates, expected=expected)
 
     # UI Basic Auth values are process globals. Apply changed credentials now;
     # self-recreating this container from inside itself is inherently racy.
@@ -1540,33 +2006,13 @@ def site_aliases_apply(host: str, revision: str = Form(...), aliases: str = Form
     site, path, plan = _alias_site_plan(host, aliases, revision)
     if plan.before == plan.after:
         return RedirectResponse(url=f"/sites/{host}", status_code=303)
-    ensure_vhost_control_plane_metadata()
-    if hashlib.sha256(path.read_bytes()).hexdigest() != revision:
-        raise HTTPException(status_code=409, detail="VHost während der Freigabe geändert")
-    dependency_error = validate_vhost_managed_dependencies(plan.after)
-    if dependency_error:
-        raise HTTPException(status_code=400, detail=dependency_error)
-    bak = backup_file(str(path))
-    if not bak:
-        raise HTTPException(status_code=500, detail="Sicherung der VHost-Konfiguration fehlgeschlagen")
     try:
-        safe_write_file(str(path), plan.after, mode=0o664)
-        result = apache_test_and_reload()
-    except Exception:
-        safe_write_file(str(path), pathlib.Path(bak).read_text(encoding="utf-8"), mode=0o664)
-        apache_test_and_reload()
-        audit_event(user, "site_aliases_apply", host, False)
+        vhost_apply_transaction(site["file"], revision, plan.after, user, "site_aliases_apply")
+    except HTTPException as exc:
+        if exc.status_code in (400, 500):
+            return render_text_page("Aliases nicht gespeichert", str(exc.detail),
+                                    back_url=f"/sites/{host}/aliases", status_code=400)
         raise
-    if not result.get("ok"):
-        safe_write_file(str(path), pathlib.Path(bak).read_text(encoding="utf-8"), mode=0o664)
-        rollback = apache_test_and_reload()
-        audit_event(user, "site_aliases_apply", host, False)
-        message = "Apache hat die Änderung abgelehnt; vorherige Datei wiederhergestellt."
-        if not rollback.get("ok"):
-            message += " WARNUNG: Apache-Rollback fehlgeschlagen; bitte sofort prüfen."
-        return render_text_page("Aliases nicht gespeichert", message,
-                                back_url=f"/sites/{host}/aliases", status_code=400)
-    audit_event(user, "site_aliases_apply", host, True)
     return RedirectResponse(url=f"/sites/{host}", status_code=303)
 
 
@@ -1609,33 +2055,13 @@ def site_settings_save(
                                   proxy_target if kind == "proxy" else "", cert)
     if content == site["raw"]:
         return RedirectResponse(url=f"/sites/{host}", status_code=303)
-    ensure_vhost_control_plane_metadata()
-    if hashlib.sha256(path.read_bytes()).hexdigest() != revision:
-        raise HTTPException(status_code=409, detail="VHost wurde während der Änderung aktualisiert. Seite neu laden.")
-    dependency_error = validate_vhost_managed_dependencies(content)
-    if dependency_error:
-        raise HTTPException(status_code=400, detail=dependency_error)
-    bak = backup_file(str(path))
     try:
-        safe_write_file(str(path), content, mode=0o664)
-        result = apache_test_and_reload()
-    except Exception:
-        if bak:
-            safe_write_file(str(path), pathlib.Path(bak).read_text(encoding="utf-8"), mode=0o664)
-            apache_test_and_reload()
+        vhost_apply_transaction(site["file"], revision, content, user, "site_settings_save")
+    except HTTPException as exc:
+        if exc.status_code in (400, 500):
+            return render_text_page("Website-Einstellungen nicht gespeichert", str(exc.detail),
+                                    back_url=f"/sites/{host}/settings", status_code=400)
         raise
-    if not result.get("ok"):
-        if bak:
-            safe_write_file(str(path), pathlib.Path(bak).read_text(encoding="utf-8"), mode=0o664)
-            rollback = apache_test_and_reload()
-        else:
-            rollback = {"ok": False}
-        audit_event(user, "site_settings_save", host, False)
-        detail = "Apache hat die neue Konfiguration abgelehnt. Vorherige Datei wiederhergestellt."
-        if not rollback.get("ok"):
-            detail += " ACHTUNG: Apache-Rollback-Reload fehlgeschlagen; bitte sofort prüfen."
-        return render_text_page("Website-Einstellungen nicht gespeichert", detail, back_url=f"/sites/{host}/settings", status_code=400)
-    audit_event(user, "site_settings_save", host, True)
     return RedirectResponse(url=f"/sites/{host}", status_code=303)
 
 
@@ -1727,7 +2153,7 @@ def site_file_delete(host: str, path: str = Form(...), directory: str = Form("")
 
 @app.get("/certificates", response_class=HTMLResponse)
 def certificates_page(request: Request, user: str = Depends(require_auth)):
-    env = env_parse(env_read_raw())
+    env = env_parse(env_read_raw(), (*SETUP_KEYS, "WILDCARD", "HOSTS"))
     certs = certificate_inventory()
     sites = enrich_sites(site_inventory(), certs)
     containers = control_request("GET", "/v1/containers", timeout=20)
@@ -1744,9 +2170,55 @@ def certificates_page(request: Request, user: str = Depends(require_auth)):
         "challenge": env.get("ACME_CHALLENGE", ""),
         "provider": env.get("DNS_PROVIDER", ""),
         "email": env.get("LE_EMAIL", ""),
+        "zones": env.get("DOMAINS", ""),
+        "token_saved": env.get("CLOUDFLARE_API_TOKEN", "") not in {"", "PASTE_TOKEN_HERE"},
+        "wildcard": env.get("WILDCARD", "true") == "true",
+        "hosts": env.get("HOSTS", ""),
+        "ddns_enabled": normalize_bool(env.get("DNS_UPDATER_ENABLED", "")) == "true",
         "certbot_enabled": env.get("CERTBOT_ENABLED", "true").lower() == "true",
         "certbot_running": certbot_running,
     })
+
+
+@app.post("/certificates/cloudflare")
+def configure_cloudflare(zones: str = Form(...), email: str = Form(...), token: str = Form(""),
+                         coverage: str = Form("wildcard"), hosts: str = Form(""),
+                         ddns: str = Form(""), user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+    zone_names = list(dict.fromkeys(validate_hostname(n, "Cloudflare-Zone") for n in re.split(r"[,\s]+", zones.strip())))
+    if len(zone_names) > 100 or any("." not in n for n in zone_names):
+        raise HTTPException(400, "Gib die vollständigen Zonennamen aus deinem Cloudflare-Konto ein.")
+    email = validate_email(email)
+    if not re.fullmatch(r"[A-Za-z0-9._+%-]+@[A-Za-z0-9.-]+", email):
+        raise HTTPException(400, "Ungültige Kontaktadresse für Let's Encrypt.")
+    updates = {"DOMAINS": ",".join(zone_names), "LE_EMAIL": email, "ACME_CHALLENGE": "dns",
+               "DNS_PROVIDER": "cloudflare", "CERTBOT_ENABLED": "true", "DNS_UPDATER_ENABLED": normalize_bool(ddns)}
+    if coverage not in {"wildcard", "hosts"}:
+        raise HTTPException(400, "Ungültige Zertifikatsauswahl.")
+    updates["WILDCARD"] = "true" if coverage == "wildcard" else "false"
+    if coverage == "hosts":
+        names = validate_aliases(hosts)
+        if not 1 <= len(names) <= 100 or any(
+            not any(host == zone or host.endswith("." + zone) for zone in zone_names) for host in names
+        ):
+            raise HTTPException(400, "Gib Hostnamen aus den angegebenen Cloudflare-Zonen ein.")
+        updates["HOSTS"] = ",".join(names)
+    if token.strip():
+        if token.strip() == "PASTE_TOKEN_HERE" or not re.fullmatch(r"[A-Za-z0-9_.=-]{1,512}", token.strip()):
+            raise HTTPException(400, "Cloudflare-Token enthält unzulässige Zeichen.")
+        updates["CLOUDFLARE_API_TOKEN"] = token.strip()
+    elif env_parse(env_read_raw()).get("CLOUDFLARE_API_TOKEN", "") in {"", "PASTE_TOKEN_HERE"}:
+        raise HTTPException(400, "Für DNS-01 wird der API-Token deiner Cloudflare-Zonen benötigt.")
+    env_update_values(updates)
+    audit_event(user, "cloudflare_setup_save", "configuration", True)
+    try:
+        result = control_request("POST", "/v1/domain-automation/apply", {}, timeout=260)
+    except HTTPException:
+        result = {}
+    audit_event(user, "domain_automation_apply", "certbot,dns_updater", result.get("ok") is True)
+    if not result.get("ok"):
+        return render_text_page("DNS und Zertifikate", "Einstellungen gespeichert. Die Übernahme durch die Dienste konnte nicht bestätigt werden. Prüfe den Dienststatus und wiederhole die Einrichtung mit leerem Tokenfeld.",
+                                "/certificates", status_code=503)
+    return RedirectResponse("/certificates?configured=1", status_code=303)
 
 
 @app.get("/activity", response_class=HTMLResponse)
@@ -1783,20 +2255,31 @@ def dns_page(request: Request, user: str = Depends(require_auth)):
 
 @app.get("/databases", response_class=HTMLResponse)
 def databases_page(request: Request, user: str = Depends(require_auth)):
-    result = control_request("GET", "/v1/databases", timeout=20)
-    users_result = control_request("GET", "/v1/database-users", timeout=20)
+    try:
+        result = control_request("GET", "/v1/databases", timeout=20)
+    except HTTPException:
+        result = {}
+    try:
+        users_result = control_request("GET", "/v1/database-users", timeout=20)
+    except HTTPException:
+        users_result = {}
     users_by_db: Dict[str, List[Dict[str, Any]]] = {}
+    pattern_grants = []
     if users_result.get("ok"):
         for row in users_result.get("users", []):
-            users_by_db.setdefault(str(row.get("database", "")), []).append(row)
+            if row.get("is_pattern") is True:
+                pattern_grants.append(row)
+            else:
+                users_by_db.setdefault(str(row.get("database", "")), []).append(row)
     env = env_parse(env_read_raw())
     return templates.TemplateResponse(request, "databases.html", {
         "request": request,
         "user": user,
         "databases": result.get("databases", []) if result.get("ok") else [],
         "users_by_db": users_by_db,
-        "db_error": "" if result.get("ok") else (result.get("error") or result.get("stderr") or ""),
-        "users_error": "" if users_result.get("ok") else (users_result.get("error") or users_result.get("stderr") or ""),
+        "pattern_grants": pattern_grants,
+        "db_error": not result.get("ok"),
+        "users_error": not users_result.get("ok"),
         "pma_bind": env.get("PHPMYADMIN_BIND", "127.0.0.1"),
         "pma_port": env.get("PHPMYADMIN_PORT", "8080"),
     })
@@ -1827,17 +2310,32 @@ def database_drop(name: str = Form(...), user: str = Depends(require_auth), _csr
 
 
 @app.post("/databases/user-create")
-def database_user_create(database: str = Form(...), username: str = Form(...), user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
+def database_user_create(database: str = Form(""), username: str = Form(""), password: str = Form(""),
+                         user: str = Depends(require_auth), _csrf: None = Depends(require_csrf)):
     database = (database or "").strip()
     username = (username or "").strip()
     if not DATABASE_NAME_RE.fullmatch(database) or not re.fullmatch(r"[A-Za-z0-9_$-]{1,32}", username):
-        raise HTTPException(status_code=400, detail="Ungueltiger Datenbank- oder Benutzername")
-    password = secrets.token_urlsafe(24)
-    result = control_request("POST", "/v1/database-user-create", {"database": database, "user": username, "password": password}, timeout=30)
-    audit_event(user, "database_user_create", f"{username}@{database}", bool(result.get("ok")), str(result.get("error") or ""))
-    if not result.get("ok"):
-        raise HTTPException(status_code=400, detail=result.get("error") or result.get("stderr") or "Datenbankbenutzer konnte nicht erstellt werden")
-    return render_text_page("Datenbankbenutzer erstellt", f"Benutzer: {username}\nDatenbank: {database}\nPasswort: {password}\n\nDas Passwort wird nur jetzt angezeigt. Bitte sicher speichern.", back_url="/databases")
+        return render_text_page("Datenbankbenutzer erstellen", "Ungültiger Datenbank- oder Benutzername.",
+                                "/databases", status_code=400)
+    if not DATABASE_PASSWORD_RE.fullmatch(password):
+        return render_text_page("Datenbankbenutzer erstellen", "Das Passwort braucht 20 bis 128 Zeichen "
+                                "aus A–Z, a–z, 0–9, Unterstrich und Bindestrich.", "/databases", status_code=400)
+    target = f"{username}@{database}"
+    try:
+        result = control_request("POST", "/v1/database-user-create",
+                                 {"database": database, "user": username, "password": password}, timeout=30)
+    except HTTPException:
+        audit_event(user, "database_user_create", target, False)
+        return render_text_page("Datenbankbenutzer erstellen", "Die Erstellung konnte nicht bestätigt werden. "
+                                "Prüfe die Benutzerliste.", "/databases", status_code=503)
+    success = result.get("ok") is True
+    audit_event(user, "database_user_create", target, success)
+    if not success:
+        message = ("Für diese Freigabe ist der Datenbankname zu lang. MariaDB zählt jeden Unterstrich "
+                   "doppelt und erlaubt insgesamt 64 Zeichen."
+                   if result.get("code") == "schema_grant_too_long" else "Der Datenbankbenutzer konnte nicht erstellt werden.")
+        return render_text_page("Datenbankbenutzer erstellen", message, "/databases", status_code=400)
+    return RedirectResponse("/databases", status_code=303)
 
 
 @app.post("/databases/user-drop")
@@ -1845,10 +2343,16 @@ def database_user_drop(username: str = Form(...), user: str = Depends(require_au
     username = (username or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_$-]{1,32}", username):
         raise HTTPException(status_code=400, detail="Ungueltiger Datenbankbenutzer")
-    result = control_request("POST", "/v1/database-user-drop", {"user": username}, timeout=30)
-    audit_event(user, "database_user_drop", username, bool(result.get("ok")), str(result.get("error") or ""))
+    try:
+        result = control_request("POST", "/v1/database-user-drop", {"user": username}, timeout=30)
+    except HTTPException:
+        audit_event(user, "database_user_drop", username, False)
+        return render_text_page("Datenbankbenutzer löschen", "Das Löschen konnte nicht bestätigt werden.",
+                                "/databases", status_code=503)
+    audit_event(user, "database_user_drop", username, result.get("ok") is True)
     if not result.get("ok"):
-        raise HTTPException(status_code=400, detail=result.get("error") or result.get("stderr") or "Datenbankbenutzer konnte nicht geloescht werden")
+        return render_text_page("Datenbankbenutzer löschen", "Der Datenbankbenutzer konnte nicht gelöscht werden.",
+                                "/databases", status_code=400)
     return RedirectResponse(url="/databases", status_code=303)
 
 
@@ -1892,7 +2396,7 @@ def vhost_preview_context(file:str,content:str,revision:str)->Dict[str,Any]:
     path=resolve_vhost_file(file)
     if vhost_revision(path)!=revision:
         raise HTTPException(status_code=409,detail="VHost zwischenzeitlich geändert")
-    vhost_check_names(content,current_file=file if revision!="new" else "")
+    vhost_check_names(content,current_file=file)
     dep=validate_vhost_managed_dependencies(content)
     if dep:raise HTTPException(status_code=400,detail=dep)
     before=path.read_text(encoding="utf-8") if revision!="new" else ""

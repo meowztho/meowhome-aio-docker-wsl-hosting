@@ -1,0 +1,142 @@
+{% extends "base.html" %}
+{% macro reservation_button(request, selected, reservation_key, label) %}
+<form method="post" action="/hosting/ftp-resource-reserve">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+  <input type="hidden" name="customer_id" value="{{ selected }}">
+  <input type="hidden" name="request_id" value="{{ reservation_key }}">
+  <button class="btn" type="submit">{{ label }}</button>
+</form>
+{% endmacro %}
+{% macro account_fields(selected, account) %}
+<input type="hidden" name="customer_id" value="{{ selected }}">
+<input type="hidden" name="resource_id" value="{{ account.resource_id }}">
+<input type="hidden" name="revision" value="{{ account.revision }}">
+{% endmacro %}
+{% macro site_choices(sites, selected_sites, prefix, legend) %}
+<fieldset style="min-width:0">
+  <legend>{{ legend }}</legend>
+  <p class="muted">Wähle 1 bis 100 Websites.</p>
+  <div class="check-grid" style="grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr))">
+    {% for site_id, names in sites.items() %}
+    <div class="check-item">
+      <input id="{{ prefix }}-{{ site_id }}" type="checkbox" name="site_ids" value="{{ site_id }}"{% if site_id in selected_sites %} checked{% endif %}>
+      <label for="{{ prefix }}-{{ site_id }}" style="overflow-wrap:anywhere">{{ names|join(', ') or site_id }}</label>
+    </div>
+    {% endfor %}
+  </div>
+</fieldset>
+{% endmacro %}
+{% block content %}
+<div class="page-header"><h1>FTP-Konten der Kunden</h1></div>
+{% if retry_reservation %}
+<section class="card stack">
+  <p>Die Reservierung konnte nicht bestätigt werden. Du kannst dieselbe Reservierung erneut anfragen.</p>
+  {{ reservation_button(request, selected, reservation_key, "Reservierung erneut anfragen") }}
+  <a href="{{ back }}">Zur Kontenübersicht</a>
+</section>
+{% elif customers %}
+<section class="card">
+  <form method="get" action="/hosting/ftp-accounts" class="toolbar">
+    <label for="customer">Kunde</label>
+    <select id="customer" name="customer_id">
+      {% for customer in customers %}
+      <option value="{{ customer.id }}" {% if customer.id == selected %}selected{% endif %}>{{ customer.display_name }}</option>
+      {% endfor %}
+    </select>
+    <button class="btn" type="submit">Anzeigen</button>
+  </form>
+  {% if suspended %}
+  <p class="notice">Dieser Kunde ist gesperrt. Seine FTP-Konten können sich derzeit nicht anmelden.</p>
+  {% endif %}
+  {% if inventory.database_state == "missing" %}
+  <p>Im Projekt ist keine FTP-Datenbank vorhanden.</p>
+  {% elif inventory.database_state == "legacy" %}
+  <p>Die vorhandene FTP-Datenbank enthält noch keine Zuordnungen für Kundenkonten.</p>
+  {% elif not inventory.accounts %}
+  <p>Für diesen Kunden ist noch kein FTP-Konto eingerichtet.</p>
+  {% endif %}
+  {% if inventory.accounts %}
+  <div class="table-wrap"><table>
+    <thead><tr><th>Benutzer</th><th>Websites</th><th>Gewünschte Anmeldung</th><th>Revision</th><th>FTP-Ressourcen-ID</th></tr></thead>
+    <tbody>{% for account in inventory.accounts %}<tr>
+      <td>{{ account.username }}</td>
+      <td>{% for site in account.site_ids %}<div>{{ inventory.sites.get(site, [])|join(', ') or site }}</div>{% endfor %}</td>
+      <td>{{ "Freigegeben" if account.enabled else "Gesperrt" }}</td>
+      <td>{{ account.revision }}</td><td><code>{{ account.resource_id }}</code></td>
+    </tr>{% endfor %}</tbody>
+  </table></div>
+  {% if suspended %}
+  <div class="stack">
+    {% for account in inventory.accounts %}
+    <details class="card card-flat">
+      <summary>{{ account.username }} bearbeiten</summary>
+      <div class="stack">
+      {% if account.enabled %}
+      <form method="post" action="/hosting/ftp-account-disable">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+        {{ account_fields(selected, account) }}
+        <button class="btn" type="submit">Anmeldung sperren</button>
+      </form>
+      {% else %}
+      <form method="post" action="/hosting/ftp-account-enable">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+        {{ account_fields(selected, account) }}
+        <button class="btn" type="submit">Anmeldung freigeben</button>
+      </form>
+      {% endif %}
+      <form method="post" action="/hosting/ftp-account-passwd" class="toolbar">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+        {{ account_fields(selected, account) }}
+        <label for="password-{{ account.resource_id }}">Neues Passwort</label>
+        <input id="password-{{ account.resource_id }}" name="password" type="password" autocomplete="new-password" required>
+        <button class="btn" type="submit">Passwort ändern</button>
+      </form>
+      {% if inventory.sites %}
+      <form method="post" action="/hosting/ftp-account-sites" class="stack">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+        {{ account_fields(selected, account) }}
+        {{ site_choices(inventory.sites, account.site_ids, account.resource_id, "Zugewiesene Websites für " ~ account.username) }}
+        <p class="muted">Die Auswahl ersetzt die bisherige Zuordnung.</p>
+        <div><button class="btn btn-primary" type="submit">Website-Zugriff speichern</button></div>
+      </form>
+      {% endif %}
+      </div>
+    </details>
+    {% endfor %}
+  </div>
+  {% endif %}
+  {% endif %}
+  {% if inventory.unbound_resource_ids %}
+  <h2>{{ "Reservierungen ohne zugeordnetes Konto" if inventory.database_state == "ready" else "Reservierte FTP-Ressourcen" }}</h2>
+  <ul>{% for rid in inventory.unbound_resource_ids %}<li><code>{{ rid }}</code></li>{% endfor %}</ul>
+  {% endif %}
+  {% if suspended %}
+  {{ reservation_button(request, selected, reservation_key, "FTP-Ressource reservieren") }}
+  {% if inventory.unbound_resource_ids and inventory.sites %}
+  <details class="card card-flat">
+    <summary>FTP-Konto anlegen</summary>
+    <form method="post" action="/hosting/ftp-account-create" class="stack">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+      <input type="hidden" name="customer_id" value="{{ selected }}">
+      <label for="ftp-reservation">Reservierung</label>
+      <select id="ftp-reservation" name="resource_id" required>
+        {% for rid in inventory.unbound_resource_ids %}<option value="{{ rid }}">{{ rid }}</option>{% endfor %}
+      </select>
+      <label for="ftp-username">Benutzername</label>
+      <input id="ftp-username" name="username" maxlength="32" pattern="[A-Za-z0-9_\-]+" autocomplete="off" required>
+      <label for="ftp-password">Passwort</label>
+      <input id="ftp-password" name="password" type="password" autocomplete="new-password" required>
+      {{ site_choices(inventory.sites, [], "ftp-create", "Website-Zugriff") }}
+      <p class="muted">Das neue Konto wird mit gesperrter Anmeldung angelegt.</p>
+      <div><button class="btn btn-primary" type="submit">FTP-Konto anlegen</button></div>
+    </form>
+  </details>
+  {% elif inventory.unbound_resource_ids %}
+  <p>Für ein FTP-Konto braucht der Kunde mindestens eine Website.</p>
+  {% endif %}
+  {% endif %}
+</section>
+{% else %}
+<p>Noch keine Kunden im Hosting-Register.</p>
+{% endif %}
+{% endblock %}

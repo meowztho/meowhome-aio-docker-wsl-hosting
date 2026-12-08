@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header split">
+  <div><h1>FTP-Zugriffsprüfung</h1><p class="muted">Prüfung der privaten FTP-Konten und der obersten Verzeichnisse unter <code>htdocs/</code>.</p></div>
+  <a class="btn btn-ghost" href="/health">Health Check</a>
+</div>
+{% if report is none %}
+<div class="notice danger">FTP-Zugriffsprüfung fehlgeschlagen. Auf dem Host kann <code>./tools/meowhome.py access-review --json</code> den Fehler genauer eingrenzen.</div>
+{% else %}
+<section class="card">
+  <h2>Aktive FTP-Konten mit Zugriff auf alle Domains</h2>
+  {% if report.ftp_all_domain_users %}
+  <ul>{% for username in report.ftp_all_domain_users %}<li><code>{{ username }}</code></li>{% endfor %}</ul>
+  {% else %}
+  <p>Keine aktiven privaten FTP-Konten mit Zugriff auf alle Domains gefunden.</p>
+  {% endif %}
+</section>
+<section class="card">
+  <h2>Webroot-Eigentümer</h2>
+  {% if report.expected_owner %}
+  <p>Konfigurierte <code>PUID:PGID</code> für den gemeinsamen Schreibzugriff durch PHP und FTP: <code>{{ report.expected_owner }}</code>.</p>
+  {% if report.webroot_owner_mismatches %}
+  <table>
+    <thead><tr><th>Webroot</th><th>UID:GID</th><th>Modus</th></tr></thead>
+    <tbody>{% for root in report.webroot_owner_mismatches %}
+    <tr><td><code>htdocs/{{ root.name }}</code></td><td><code>{{ root.owner }}</code></td><td><code>{{ root.mode }}</code></td></tr>
+    {% endfor %}</tbody>
+  </table>
+  <p>Bei Schreibfehlern den Eigentümer mit der betroffenen Anwendung abgleichen. Auf dem Host mit <code>stat</code> die Metadaten des betroffenen Verzeichnisses oder der Datei prüfen.</p>
+  {% else %}
+  <p>Keine abweichenden Eigentümer auf der obersten Ebene gefunden.</p>
+  {% endif %}
+  {% else %}
+  <p>Eigentümervergleich nicht verfügbar. Die Einstellungen <code>PUID</code> und <code>PGID</code> in der Projektdatei <code>.env</code> prüfen.</p>
+  {% endif %}
+</section>
+{% if report.expected_owner and report.webroot_permission_issues is defined %}
+<section class="card">
+  <h2>Verzeichnisrechte für PHP und FTP</h2>
+  <p>MeowHome prüft die Unix-Rechte der konfigurierten UID und GID am jeweiligen Webroot. Schreib- und Suchrecht werden zum Anlegen von Dateien benötigt.</p>
+  {% if report.webroot_permission_issues %}
+  <table><thead><tr><th>Webroot</th><th>UID:GID</th><th>Modus</th><th>Befund</th></tr></thead><tbody>
+  {% for root in report.webroot_permission_issues %}
+    <tr><td><code>htdocs/{{ root.name }}</code></td><td>{{ root.owner }}</td><td><code>{{ root.mode }}</code></td><td>
+    {% if root.reason == 'mode' %}
+      {{ {'owner':'Eigentümer', 'group':'Gruppe', 'other':'Andere'}[root['class']] }} ·
+      {% for right in root.missing %}{{ {'list':'Auflisten fehlt', 'write':'Schreibrecht fehlt', 'traverse':'Suchrecht fehlt'}[right] }}{% if not loop.last %}, {% endif %}{% endfor %}
+    {% elif root.reason == 'acl' %}Erweiterte Zugriffs-ACL vorhanden. Die Einträge mit <code>getfacl</code> prüfen.
+    {% else %}Zugriffs-ACL konnte nicht gelesen werden.{% endif %}</td></tr>
+  {% endfor %}</tbody></table>
+  {% else %}<p>Die geprüften Webroot-Modi erlauben Auflisten, Schreiben und Betreten.</p>{% endif %}
+</section>
+{% endif %}
+{% if report.legacy_env_keys %}
+<section class="card">
+  <h2>Ältere FTP-Einstellungen</h2>
+  <ul>{% for key in report.legacy_env_keys %}<li><code>{{ key }}</code></li>{% endfor %}</ul>
+</section>
+{% endif %}
+{% endif %}
+{% endblock %}
