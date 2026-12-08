@@ -2,7 +2,7 @@
 
 **All-in-One Docker-based Web Hosting Stack with FTP, SSL, DNS, backups, and a local control plane**
 
-Stable release: **2.9.6**. This checkout: **2.9.7-dev.1** (unreleased).
+Stable release: **2.9.6**. This checkout: **2.9.7**
 
 Frozen private release: [artifacts and verification](docs/releases/v2.9.6-private-stable.md).
 
