@@ -1,22 +1,279 @@
-import importlib.util
+import json
 import os
 import pathlib
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
-import sys
+from unittest import mock
+import contextlib
+import io
+
+from assets.tools import hosting, meowhome as core
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("meowhome_core_cli", ROOT / "assets/tools/meowhome.py")
-core = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = core
-assert SPEC.loader is not None
-SPEC.loader.exec_module(core)
 
 
 class CoreCliTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "Webroot mode bits require Unix permissions")
+    def test_webroot_review_selects_one_mode_class_and_defers_extended_acls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp)
+            path.chmod(0o570)
+            info = path.stat()
+            self.assertEqual(core.webroot_permissions(path, info, (info.st_uid, info.st_gid))["missing"], ["write"])
+            self.assertIsNone(core.webroot_permissions(path, info, (info.st_uid + 1, info.st_gid)))
+            other = core.webroot_permissions(path, info, (info.st_uid + 1, info.st_gid + 1))
+            self.assertEqual((other["class"], other["missing"]), ("other", ["list", "write", "traverse"]))
+            with mock.patch.object(os, "listxattr", return_value=["system.posix_acl_access"]):
+                result = core.webroot_permissions(path, info, (info.st_uid + 1, info.st_gid))
+                self.assertEqual(result["reason"], "acl")
+                self.assertNotIn("missing", result)
+
+    def test_private_ftp_diagnostics_use_owner_projection_and_refuse_missing_view(self):
+        import sqlite3
+        project = self.make_project(self.valid_env())
+        path = project / "ftp/users.sqlite"
+        path.parent.mkdir(exist_ok=True)
+        with sqlite3.connect(path) as con:
+            con.executescript("""
+                CREATE TABLE users(username TEXT PRIMARY KEY, enabled INT, home_rel TEXT, access_mode TEXT);
+                CREATE TABLE user_resource_bindings(username TEXT PRIMARY KEY, resource_id TEXT);
+                INSERT INTO users VALUES ('private',1,'','all'),('customer',1,'','all');
+                INSERT INTO user_resource_bindings VALUES ('customer','bound');
+                CREATE VIEW private_users AS SELECT u.* FROM users u WHERE NOT EXISTS
+                  (SELECT 1 FROM user_resource_bindings b WHERE b.username=u.username);
+            """)
+        self.assertEqual(core.access_review(project)["ftp_all_domain_users"], ["private"])
+        generated = project / "ftp/data/users.d"
+        generated.mkdir(parents=True, exist_ok=True)
+        (generated / "private").write_text("local_root=/var/www\n")
+        issues = core.validate_config(project)
+        self.assertNotIn("ftp_generated_state_drift", [issue.code for issue in issues])
+        with sqlite3.connect(path) as con:
+            con.execute("DROP VIEW private_users")
+        with self.assertRaises(ValueError):
+            core.access_review(project)
+        self.assertIn("ftp_user_db", [issue.code for issue in core.validate_config(project)])
+
+    def test_customer_runtime_settings_are_validated_without_enabling_services(self):
+        for extra, code in (("MEOWHOME_CUSTOMER_WEB_IMAGE=web:latest\n", "customer_image_id"),
+                            ("MEOWHOME_CUSTOMER_UID_MIN=9999\n", "customer_uid_range"),
+                            ("MEOWHOME_CUSTOMER_UID_MIN=40000\nMEOWHOME_CUSTOMER_UID_MAX=30000\n", "customer_uid_range")):
+            with self.subTest(extra=extra):
+                project = self.make_project(self.valid_env() + "\n" + extra)
+                self.assertIn(code, [issue.code for issue in core.validate_config(project)])
+
+    def test_engine_mismatch_refuses_cli_before_lifecycle_or_local_repair(self):
+        project = self.make_project(self.valid_env() + "\nMEOWHOME_ENGINE_ID=expected-1234\n")
+        before = {str(p.relative_to(project)): p.read_bytes() for p in project.rglob("*") if p.is_file()}
+        for arguments in (("up", "--build"), ("restart", "php"), ("restart", "web"),
+                          ("repair-control-plane", "--json"), ("logs", "php")):
+            with self.subTest(arguments=arguments), mock.patch.object(core.subprocess, "run",
+                    return_value=subprocess.CompletedProcess([], 0, "other-5678\n", "secret")) as run, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(core.main(["--project", str(project), *arguments]), 1)
+                self.assertNotIn("secret", stderr.getvalue())
+                self.assertEqual([call.args[0] for call in run.call_args_list],
+                                 [["docker", "info", "--format", "{{.ID}}"]])
+        self.assertEqual(before, {str(p.relative_to(project)): p.read_bytes()
+                                  for p in project.rglob("*") if p.is_file()})
+
+    def test_matching_engine_allows_cli_restart_and_doctor_stays_read_only(self):
+        project = self.make_project(self.valid_env() + "\nMEOWHOME_ENGINE_ID=expected-1234\n")
+        with mock.patch.object(core, "require_compose", return_value=["docker", "compose"]), \
+                mock.patch.object(core.subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], 0, "expected-1234\n", ""),
+                    subprocess.CompletedProcess([], 0)]) as run:
+            self.assertEqual(core.main(["--project", str(project), "restart", "php"]), 0)
+            self.assertEqual(run.call_args_list[-1].args[0], ["docker", "compose", "restart", "php"])
+        with mock.patch.object(core.subprocess, "run") as run:
+            self.assertTrue(core.doctor(project, include_runtime=False)["ok"])
+            run.assert_not_called()
+        with mock.patch.object(core.subprocess, "run", return_value=
+                subprocess.CompletedProcess([], 0, "other-5678\n", "")) as run:
+            report = core.doctor(project)
+            self.assertFalse(report["ok"])
+            self.assertIn("docker_engine_policy", [issue["code"] for issue in report["issues"]])
+            self.assertEqual(run.call_count, 1)
+
+    @unittest.skipUnless(os.name == "posix", "Hosting registry requires POSIX permissions")
+    def test_hosting_operator_cli_requires_explicit_init_and_keeps_definitions_suspended(self):
+        with tempfile.TemporaryDirectory(prefix="meowhome-hosting-cli-") as td:
+            project = pathlib.Path(td)
+            (project / "docker-compose.yml").write_text("services: {}\n")
+            # B1 only prepares inactive logical definitions. No backend binding
+            # or Docker operation is allowed here, even for a pinned project.
+            (project / ".env").write_text("MEOWHOME_HOSTING_MODE=multi\nMEOWHOME_ENGINE_ID=offline-definition-1234\n")
+            bindir = project / "bin"
+            bindir.mkdir()
+            for executable in ("docker", "docker-compose"):
+                tool = bindir / executable
+                tool.write_text('#!/bin/sh\necho unexpected-docker-call >> "$PROBE_LOG"\nexit 97\n')
+                tool.chmod(0o700)
+            env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"],
+                       PROBE_LOG=str(project / "calls"), DOCKER_HOST="unix://" + str(project / "unavailable.sock"))
+            env.pop("DOCKER_CONTEXT", None)
+            def invoke(*args):
+                return subprocess.run(
+                    [sys.executable, str(ROOT / "assets/tools/meowhome.py"), "--project", str(project), "hosting", *args],
+                    env=env, text=True, capture_output=True, timeout=10)
+            missing = invoke("list", "--json")
+            self.assertEqual(missing.returncode, 1)
+            self.assertFalse((project / "state").exists())
+            self.assertEqual(json.loads(invoke("init", "--json").stdout), {"schema_version": 8, "created": True})
+            self.assertEqual(json.loads(invoke("init", "--json").stdout)["created"], False)
+            self.assertEqual(json.loads(invoke("migrate", "--json").stdout),
+                             {"from_version": 8, "schema_version": 8, "migrated": False})
+            created = json.loads(invoke("create", "Alice", "--json").stdout)
+            self.assertEqual(created["status"], "suspended")
+            self.assertEqual(json.loads(invoke("list", "--json").stdout), [created])
+            refused = invoke("suspend", created["id"], "--revision", "99", "--json")
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("revision conflict", refused.stderr)
+            self.assertEqual(json.loads(invoke("list", "--json").stdout), [created])
+            self.assertEqual(invoke("activate", created["id"]).returncode, 2)
+            self.assertEqual(invoke("issue-session", created["id"]).returncode, 2)
+            self.assertEqual(invoke("storage", created["id"], "--json").returncode, 1)
+            arguments = ("storage-reserve", created["id"], "--size-mib", "64", "--inodes", "1024",
+                         "--request-id", "cli-storage-test-0001", "--revision", "1", "--json")
+            reserved = invoke(*arguments)
+            self.assertEqual(reserved.returncode, 0, reserved.stderr)
+            self.assertEqual(json.loads(invoke(*arguments).stdout), json.loads(reserved.stdout))
+            self.assertEqual(json.loads(invoke("storage", created["id"], "--json").stdout),
+                             json.loads(reserved.stdout))
+            self.assertEqual(json.loads(invoke("list", "--json").stdout), [created])
+            self.assertFalse(list(project.rglob("*.ext4")))
+            self.assertFalse((project / "calls").exists())
+
+    def test_runtime_update_cli_requires_revision_and_manifest_expectations(self):
+        parser = core.build_parser()
+        base = ["hosting", "runtime-update", "a" * 32]
+        for flags in ([], ["--revision", "4"], ["--expected-manifest", "e" * 64]):
+            with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args(base + flags)
+        args = parser.parse_args(base + ["--revision", "4", "--expected-manifest", "e" * 64])
+        self.assertEqual((args.revision, args.expected_manifest), (4, "e" * 64))
+
+    def test_runtime_config_and_update_dispatch_to_existing_owners(self):
+        from assets.tools import hosting_provision, hosting_runtime_files
+        project = self.make_project(self.valid_env())
+        cid = "a" * 32
+        digest = "e" * 64
+        identity = {"uid": 23000, "gid": 23000}
+        with mock.patch.dict(sys.modules, {"hosting": hosting,
+                "hosting_provision": hosting_provision, "hosting_runtime_files": hosting_runtime_files}), \
+                mock.patch.object(hosting, "HostingStore") as store, \
+                mock.patch.object(hosting_runtime_files, "read_manifest", return_value={"manifest_sha256": digest}) as read, \
+                mock.patch.object(hosting_provision, "update_runtime", return_value={"updated": True, "services_started": False}) as update, \
+                mock.patch.object(core.subprocess, "run", side_effect=AssertionError("unexpected Docker call")), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            store.return_value.get_customer_runtime.return_value = identity
+            self.assertEqual(core.main(["--project", str(project), "hosting", "runtime-config", cid, "--json"]), 0)
+            self.assertEqual(json.loads(output.getvalue()), {"manifest_sha256": digest})
+            read.assert_called_once_with(project, cid, 23000, 23000)
+            output.seek(0)
+            output.truncate()
+            self.assertEqual(core.main(["--project", str(project), "hosting", "runtime-update", cid,
+                "--revision", "4", "--expected-manifest", digest, "--json"]), 0)
+            self.assertFalse(json.loads(output.getvalue())["services_started"])
+            update.assert_called_once_with(project, store.return_value, cid, 4, digest, web_only=False)
+
+    def test_web_only_cli_flag_reaches_prepare_and_update_only(self):
+        from assets.tools import hosting_provision
+        project = self.make_project(self.valid_env())
+        cid = "a" * 32
+        base = ["--project", str(project), "hosting"]
+        receipt = {"services_started": False}
+        with mock.patch.dict(sys.modules, {"hosting": hosting, "hosting_provision": hosting_provision}), \
+                mock.patch.object(hosting, "HostingStore") as store, \
+                mock.patch.object(hosting_provision, "prepare_runtime", return_value=receipt) as prepare, \
+                mock.patch.object(hosting_provision, "update_runtime", return_value=receipt) as update, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(core.main(base + ["runtime-prepare", cid, "--request-id", "prepare-web-only",
+                "--revision", "3", "--web-only", "--json"]), 0)
+            prepare.assert_called_once_with(project, store.return_value, cid, "prepare-web-only", 3,
+                                            web_only=True)
+            self.assertEqual(core.main(base + ["runtime-update", cid, "--revision", "4",
+                "--expected-manifest", "e" * 64, "--web-only", "--json"]), 0)
+            update.assert_called_once_with(project, store.return_value, cid, 4, "e" * 64, web_only=True)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            core.build_parser().parse_args(["hosting", "runtime-recover", cid, "--web-only"])
+
+    def test_managed_stop_cli_preserves_partial_result_and_nonzero_exit(self):
+        from assets.tools import hosting_lifecycle
+        project = self.make_project(self.valid_env())
+        cid, request = "a" * 32, "stop-request-test-1234"
+        base = ["--project", str(project), "hosting"]
+        with mock.patch.dict(sys.modules, {"hosting": hosting, "hosting_lifecycle": hosting_lifecycle}), \
+                mock.patch.object(hosting, "HostingStore") as store, \
+                mock.patch.object(hosting_lifecycle, "stop_runtime") as stop, \
+                mock.patch.object(hosting_lifecycle, "suspend_customer") as suspend, \
+                mock.patch.object(core.subprocess, "run", side_effect=AssertionError("unexpected Docker")), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            for pending in (True, False):
+                stop.return_value = {"customer_id": cid, "customer_status": "suspended",
+                                     "services_stopped": False, "stop_pending": pending}
+                output.seek(0); output.truncate()
+                self.assertEqual(core.main(base + ["runtime-stop", cid, "--request-id", request,
+                    "--revision", "4", "--json"]), 1)
+                self.assertEqual(json.loads(output.getvalue()), stop.return_value)
+            stop.assert_called_with(project, store.return_value, cid, request, 4)
+            suspend.return_value = {"customer_id": cid, "services_stopped": True, "stop_pending": False}
+            self.assertEqual(core.main(base + ["suspend", cid, "--revision", "4", "--json"]), 0)
+            suspend.assert_called_once_with(project, store.return_value, cid, 4)
+            output.seek(0); output.truncate()
+            store.return_value.get_managed_lifecycle_intent.return_value = {"customer_id": cid, "state": "pending"}
+            self.assertEqual(core.main(base + ["runtime-state", cid, "--json"]), 0)
+            self.assertEqual(json.loads(output.getvalue())["state"], "pending")
+
+    def test_web_runtime_check_cli_requires_revision_and_dispatches_initial_plan(self):
+        from assets.tools import hosting_activation
+
+        project = self.make_project(self.valid_env())
+        cid = "a" * 32
+        base = ["--project", str(project), "hosting", "runtime-check-web", cid]
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            core.build_parser().parse_args(base + ["--json"])
+        result = {"customer_id": cid, "expected_revision": 4, "compose_project": "test-scope",
+                  "manifest_sha256": "d" * 64, "source_sha256": "e" * 64}
+        with mock.patch.dict(sys.modules, {"hosting": hosting, "hosting_activation": hosting_activation}), \
+                mock.patch.object(hosting, "HostingStore") as store, \
+                mock.patch.object(hosting_activation, "plan_web_activation", return_value=result) as plan, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(core.main(base + ["--revision", "4", "--json"]), 0)
+            self.assertEqual(json.loads(output.getvalue()), result)
+            plan.assert_called_once_with(project, store.return_value, cid, 4)
+
+    def test_web_runtime_start_cli_preserves_partial_failure_and_completed_retry(self):
+        from assets.tools import hosting_activation
+
+        project = self.make_project(self.valid_env())
+        cid, request = "a" * 32, "start-web-request-1234"
+        base = ["--project", str(project), "hosting", "runtime-start-web", cid]
+        for flags in (("--request-id", request), ("--revision", "4")):
+            with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                core.build_parser().parse_args(base + list(flags))
+        with mock.patch.dict(sys.modules, {"hosting": hosting, "hosting_activation": hosting_activation}), \
+                mock.patch.object(hosting, "HostingStore") as store, \
+                mock.patch.object(hosting_activation, "start_web_runtime") as start:
+            outcomes = (
+                (0, {"customer_status": "active", "readiness_verified": True}),
+                (0, {"already_completed": True, "readiness_verified": None}),
+                (1, {"customer_status": "suspended", "readiness_verified": False, "error": "Start pending"}),
+            )
+            for expected, result in outcomes:
+                with self.subTest(result=result), contextlib.redirect_stdout(io.StringIO()) as output:
+                    start.return_value = result
+                    self.assertEqual(core.main(base + ["--request-id", request, "--revision", "4", "--json"]), expected)
+                    self.assertEqual(json.loads(output.getvalue()), result)
+                    start.assert_called_with(project, store.return_value, cid, request, 4)
+
     def make_project(self, env_text: str) -> pathlib.Path:
-        tmp = pathlib.Path(tempfile.mkdtemp(prefix="meowhome-core-test-"))
+        directory = tempfile.TemporaryDirectory(prefix="meowhome-core-test-")
+        self.addCleanup(directory.cleanup)
+        tmp = pathlib.Path(directory.name)
         directory_paths = {"apache/vhosts", "htdocs"}
         for rel in core.CORE_PATHS:
             p = tmp / rel
@@ -54,6 +311,18 @@ class CoreCliTests(unittest.TestCase):
         self.assertTrue(report["ok"], report)
         self.assertEqual(report["summary"]["errors"], 0)
 
+    @unittest.skipUnless(os.name == "posix", "Hosting registry requires POSIX permissions")
+    def test_validate_config_reads_schema3_registry_from_package_namespace(self):
+        env = self.valid_env() + "\nMEOWHOME_CUSTOMER_DOMAINS_ENABLED=1"
+        project = self.make_project(env)
+        state = project / "state"
+        state.mkdir(mode=0o700)
+        store = hosting.HostingStore(state / "hosting.sqlite")
+        store.initialize()
+
+        codes = {issue.code for issue in core.validate_config(project)}
+        self.assertNotIn("customer_domains_unavailable", codes)
+
 
     def test_host_project_dir_is_required_and_absolute(self):
         missing = self.make_project(self.valid_env().replace("MEOWHOME_HOST_PROJECT_DIR=/srv/meowhome\n", ""))
@@ -73,6 +342,14 @@ class CoreCliTests(unittest.TestCase):
         report = core.doctor(project, include_runtime=False)
         codes = {item["code"] for item in report["issues"] if item["severity"] == "error"}
         self.assertIn("cloudflare_token_missing", codes)
+
+    def test_zones_are_optional_until_dns_or_certificates_are_enabled(self):
+        local = self.valid_env().replace("DOMAINS=example.org", "DOMAINS=")
+        for key in (None, "DNS_UPDATER_ENABLED", "CERTBOT_ENABLED"):
+            with self.subTest(enabled=key):
+                env = local.replace(f"{key}=false", f"{key}=true") if key else local
+                codes = [issue.code for issue in core.validate_config(self.make_project(env))]
+                self.assertEqual("domains_invalid" in codes, key is not None)
 
     def test_legacy_and_numeric_config_are_reported(self):
         project = self.make_project(self.valid_env() + "\nFTP_ENABLED=true\nCERTBOT_RETRY_SECONDS=5")
@@ -96,6 +373,14 @@ class CoreCliTests(unittest.TestCase):
         self.assertTrue(all(i.severity == "error" for i in duplicate_issues))
         self.assertEqual(core.read_env(project / ".env")["PUID"], "1001")
         self.assertEqual(core.read_env(project / ".env")["PGID"], "1001")
+
+    def test_doctor_and_permission_repair_read_the_same_commented_host_ids(self):
+        settings = self.valid_env().replace("PUID=1000", "PUID = '1234' # operator")
+        settings = settings.replace("PGID=1000", 'PGID="2345" # project group')
+        project = self.make_project(settings + '\nDESCRIPTION="notes\nPUID=998\nPGID=999\n"\n')
+        self.assertEqual(core.canonical_host_ids(project), (1234, 2345))
+        issues = core.validate_config(project)
+        self.assertFalse(any(i.code in {"duplicate_env_key", "numeric_value", "env_syntax"} for i in issues))
 
     def test_ftp_generated_state_drift_is_reported(self):
         project = self.make_project(self.valid_env())
@@ -178,7 +463,7 @@ class CoreCliTests(unittest.TestCase):
         self.assertEqual(len(matches), 1)
 
     def test_proxy_override_typo_outside_managed_domains_is_reported(self):
-        project = self.make_project(self.valid_env() + "\nPROXIED_OVERRIDES=mail.it.phi.de=false")
+        project = self.make_project(self.valid_env() + "\nPROXIED_OVERRIDES=mail.example.invalid=false")
         codes = [issue.code for issue in core.validate_config(project)]
         self.assertIn("proxied_override_outside_domains", codes)
 

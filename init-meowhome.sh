@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ============================================================
 # MeowHome Bootstrapper (Core + Tools + FTP Virtual Users)
-# Version: 2.9.6 (resource-oriented hosting control panel)
+# Version: 2.9.7-dev.1 (resource-oriented hosting control panel)
 # - erstellt ~/meowhome komplett
 # - Tools unter ./tools (modular erweiterbar)
 # - FTP: vsftpd Virtual Users + Tool (SQLite auf Host)
@@ -22,7 +22,38 @@ set -euo pipefail
 # - ACME_CHALLENGE=dns (default, Cloudflare DNS-01, wildcard) or ACME_CHALLENGE=http (HTTP-01 fallback, no wildcard)
 # ============================================================
 
-PROJECT_DIR="${1:-$HOME/meowhome}"
+usage() {
+  printf '%s\n' 'Usage: bash init-meowhome.sh [--start] [PROJECT_DIR]' \
+    'Install or update MeowHome (default: ~/meowhome).' \
+    '--start    Build and start the installed stack using the selected Docker engine.'
+}
+
+START=0
+PROJECT_DIR=""
+while (( $# )); do
+  case "$1" in
+    --start) START=1 ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) usage >&2; exit 2 ;;
+    *)
+      if [[ -n "$PROJECT_DIR" || -z "$1" ]]; then
+        usage >&2
+        exit 2
+      fi
+      PROJECT_DIR="$1"
+      ;;
+  esac
+  shift
+done
+if (( $# )); then
+  if [[ -n "$PROJECT_DIR" || $# != 1 || -z "$1" ]]; then
+    usage >&2
+    exit 2
+  fi
+  PROJECT_DIR="$1"
+fi
+PROJECT_DIR="${PROJECT_DIR:-$HOME/meowhome}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Validate the complete installer package before touching the destination. The
@@ -31,17 +62,26 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REQUIRED_SOURCES=(
   AGENTS.md ARCHITECTURE.md CHANGELOG.md VERSION
   assets/tools/warmup.sh assets/tools/backup/restore.sh assets/tools/backup/backup.sh
-  assets/tools/permissions_hardening.sh assets/tools/meowhome.py
+  assets/tools/backup/ftp_snapshot.py
+  assets/tools/permissions_hardening.sh assets/tools/meowhome.py assets/tools/hosting.py
+  assets/tools/hosting_storage.py
+  assets/tools/hosting_runtime.py assets/tools/hosting_runtime_files.py
+  assets/tools/hosting_preflight.py assets/tools/hosting_provision.py assets/tools/hosting_lifecycle.py
+  assets/tools/hosting_activation.py assets/tools/hosting_web_network.py assets/tools/hosting_web_health.py
+  assets/tools/hosting_web_boundary.py assets/tools/hosting_web_readiness.py assets/tools/hosting_web_mounts.py
+  assets/tools/vhost_names.py assets/tools/vhost_transactions.py assets/tools/runtime_engine.py
   assets/root/.gitignore assets/root/.env.example
   assets/htdocs/example.com/index.php
   assets/apache/snippets/php-fpm.conf assets/apache/snippets/ssl-common.conf
   assets/apache/snippets/cf-safe-redirect.conf assets/apache/snippets/cloudflare-origin-pull-ca.pem
   assets/apache/vhosts/10-example.conf assets/apache/vhosts/20-templates.conf
   assets/ftp/Dockerfile assets/ftp/entrypoint.sh assets/ftp/build-ftps-pem.sh
-  assets/tools/ftp/meowftp.py assets/tools/ftp/debug-ftp.sh assets/tools/ftp/fix-permissions.sh
+  assets/tools/ftp/meowftp.py assets/tools/ftp/runtime_state.py assets/tools/ftp/debug-ftp.sh assets/tools/ftp/fix-permissions.sh
+  assets/tools/ftp/tls.py
   assets/root/docker-compose.yml assets/web/Dockerfile assets/php/Dockerfile assets/php/custom.ini
   assets/certbot/Dockerfile assets/certbot/run.sh assets/dns-updater/Dockerfile assets/dns-updater/run.sh
   meowhome-control/Dockerfile meowhome-control/server.py
+  meowhome-storage/Dockerfile meowhome-storage/helper.py
 )
 for source in "${REQUIRED_SOURCES[@]}"; do
   if [[ ! -f "$SCRIPT_DIR/$source" ]]; then
@@ -58,7 +98,7 @@ fi
 # identity is explicit. Refuse direct root installs that would configure PHP
 # and FTP to run as UID/GID 0.
 if [[ "$(id -u)" == "0" ]]; then
-  if [[ ! "${SUDO_UID:-}" =~ ^[0-9]+$ || ! "${SUDO_GID:-}" =~ ^[0-9]+$ || "$SUDO_UID" == "0" ]]; then
+  if [[ -z "${SUDO_UID:-}" || -z "${SUDO_GID:-}" ]]; then
     echo "ERROR: run as a regular host user, or invoke through sudo so SUDO_UID/SUDO_GID identify that user" >&2
     exit 1
   fi
@@ -68,6 +108,14 @@ else
   HOST_UID="$(id -u)"
   HOST_GID="$(id -g)"
 fi
+for host_id in "$HOST_UID" "$HOST_GID"; do
+  if [[ ! "$host_id" =~ ^[0-9]{1,10}$ ]] || (( 10#$host_id < 1 || 10#$host_id > 4294967294 )); then
+    echo "ERROR: the invoking host user and group must both have valid non-root Linux IDs" >&2
+    exit 1
+  fi
+done
+HOST_UID="$((10#$HOST_UID))"
+HOST_GID="$((10#$HOST_GID))"
 
 # Only an absent or genuinely empty target is a clean installation. This
 # boundary allows sudo to hand off files created by a clean install without
@@ -93,22 +141,15 @@ PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd -P)"
 # Struktur
 # ----------------------------
 mkdir -p \
-  "$PROJECT_DIR/apache/vhosts" \
-  "$PROJECT_DIR/apache/snippets" \
-  "$PROJECT_DIR/htdocs" \
   "$PROJECT_DIR/web" \
   "$PROJECT_DIR/php" \
   "$PROJECT_DIR/certbot" \
   "$PROJECT_DIR/dns-updater" \
   "$PROJECT_DIR/control" \
-  "$PROJECT_DIR/ftp/data/users.d" \
-  "$PROJECT_DIR/ftp/ssl" \
   "$PROJECT_DIR/tools/ftp" \
   "$PROJECT_DIR/tools/backup" \
   "$PROJECT_DIR/tools/apache" \
   "$PROJECT_DIR/db" \
-  "$PROJECT_DIR/letsencrypt" \
-  "$PROJECT_DIR/state" \
   "$PROJECT_DIR/legacy"
 
 chmod 700 "$PROJECT_DIR/control"
@@ -129,6 +170,7 @@ chmod +x "$PROJECT_DIR/tools/backup/restore.sh"
 # Tools: Backup
 # ----------------------------
 cp "$SCRIPT_DIR/assets/tools/backup/backup.sh" "$PROJECT_DIR/tools/backup/backup.sh"
+cp "$SCRIPT_DIR/assets/tools/backup/ftp_snapshot.py" "$PROJECT_DIR/tools/backup/ftp_snapshot.py"
 chmod +x "$PROJECT_DIR/tools/backup/backup.sh"
 
 # ----------------------------
@@ -139,6 +181,15 @@ chmod +x "$PROJECT_DIR/tools/permissions_hardening.sh"
 
 # Core operational interface + contract docs
 cp "$SCRIPT_DIR/assets/tools/meowhome.py" "$PROJECT_DIR/tools/meowhome.py"
+cp "$SCRIPT_DIR/assets/tools/hosting.py" "$PROJECT_DIR/tools/hosting.py"
+cp "$SCRIPT_DIR/assets/tools/hosting_storage.py" "$PROJECT_DIR/tools/hosting_storage.py"
+for module in hosting_runtime hosting_runtime_files hosting_preflight hosting_provision hosting_lifecycle \
+  hosting_activation hosting_web_network hosting_web_boundary hosting_web_readiness hosting_web_mounts hosting_web_health; do
+  cp "$SCRIPT_DIR/assets/tools/$module.py" "$PROJECT_DIR/tools/$module.py"
+done
+cp "$SCRIPT_DIR/assets/tools/vhost_names.py" "$PROJECT_DIR/tools/vhost_names.py"
+cp "$SCRIPT_DIR/assets/tools/vhost_transactions.py" "$PROJECT_DIR/tools/vhost_transactions.py"
+install -m 0755 "$SCRIPT_DIR/assets/tools/runtime_engine.py" "$PROJECT_DIR/tools/runtime_engine.py"
 chmod +x "$PROJECT_DIR/tools/meowhome.py"
 cp "$SCRIPT_DIR/ARCHITECTURE.md" "$PROJECT_DIR/ARCHITECTURE.md"
 cp "$SCRIPT_DIR/AGENTS.md" "$PROJECT_DIR/AGENTS.md"
@@ -169,14 +220,13 @@ fi
 # their explicit IDs to avoid changing ownership contracts during upgrades.
 if [ "$FRESH_ENV" = "1" ]; then
   sed -i -E "s/^PUID=.*/PUID=${HOST_UID}/; s/^PGID=.*/PGID=${HOST_GID}/" "$PROJECT_DIR/.env"
-  INITIAL_UI_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
-  python3 - "$PROJECT_DIR/.env" "$INITIAL_UI_PASSWORD" <<'PY_INIT_UI'
+  python3 - "$PROJECT_DIR/.env" <<'PY_INIT_UI'
 from pathlib import Path
 import sys
 import secrets
-path=Path(sys.argv[1]); password=sys.argv[2]
+path=Path(sys.argv[1])
 lines=path.read_text().splitlines()
-generated = {"MEOWHOME_UI_PASS": password,
+generated = {"MEOWHOME_UI_PASS": secrets.token_urlsafe(24),
              "DB_ROOT_PASSWORD": secrets.token_urlsafe(32),
              "DB_PASSWORD": secrets.token_urlsafe(32)}
 out=[]; found=set()
@@ -191,68 +241,62 @@ for key in generated.keys() - found:
     out.append(key + "=" + generated[key])
 path.write_text("\n".join(out)+"\n")
 PY_INIT_UI
-  echo "[security] Initial MeowHome UI login: admin / ${INITIAL_UI_PASSWORD}"
-  echo "[security] Store it securely and change it in Setup after first login."
 fi
 
 # Existing .env files from older/manual setups may contain duplicate canonical
 # IDs. Keep the last assignment (the effective dotenv value) and collapse each
 # key to one line so host tools and Compose cannot disagree about ownership.
-normalize_env_key_last_wins() {
-  local key="$1"
-  local count value tmp
-  count="$(grep -cE "^${key}=" "$PROJECT_DIR/.env" || true)"
-  [ "${count:-0}" -le 1 ] && return 0
+python3 -IB - "$PROJECT_DIR" "$HOST_UID" "$HOST_GID" <<'PY_INSTALL_IDS'
+import codecs
+from pathlib import Path
+import re
+import sys
 
-  value="$(grep -E "^${key}=" "$PROJECT_DIR/.env" | tail -n1 | cut -d= -f2-)"
-  tmp="$(mktemp)"
-  awk -v key="$key" -v value="$value" '
-    BEGIN { written = 0 }
-    $0 ~ ("^" key "=") {
-      if (!written) { print key "=" value; written = 1 }
-      next
-    }
-    { print }
-  ' "$PROJECT_DIR/.env" > "$tmp"
-  cat "$tmp" > "$PROJECT_DIR/.env"
-  rm -f "$tmp"
-  echo "[upgrade] Duplicate ${key} entries collapsed; preserved last value: ${value}"
-}
+project = Path(sys.argv[1])
+sys.path.insert(0, str(project / "tools"))
+from runtime_engine import dotenv_literal, env_assignments, locked_env_file, replace_locked_env
 
-normalize_env_key_last_wins "PUID"
-normalize_env_key_last_wins "PGID"
-
-# This technical locator is owned by the installation location, not by user
-# configuration. It must match the real host path so Compose invocations from
-# inside the UI container still create bind mounts against the WSL host path.
-set_env_key() {
-  local key="$1" value="$2" tmp
-  tmp="$(mktemp)"
-  awk -v key="$key" -v value="$value" '
-    BEGIN { written = 0 }
-    $0 ~ ("^" key "=") {
-      if (!written) { print key "=" value; written = 1 }
-      next
-    }
-    { print }
-    END { if (!written) print key "=" value }
-  ' "$PROJECT_DIR/.env" > "$tmp"
-  cat "$tmp" > "$PROJECT_DIR/.env"
-  rm -f "$tmp"
-}
-
-set_env_key "MEOWHOME_HOST_PROJECT_DIR" "$PROJECT_DIR"
-if ! grep -q '^PUID=' "$PROJECT_DIR/.env"; then
-  # Upgrade compatibility: v2.2/v2.3 installations may have only the legacy
-  # FTP_HOST_UID key. Preserve that ownership contract instead of silently
-  # switching existing bind-mounted content to the invoking host user.
-  LEGACY_PUID="$(grep -E '^FTP_HOST_UID=[0-9]+$' "$PROJECT_DIR/.env" | tail -n1 | cut -d= -f2- || true)"
-  printf '\nPUID=%s\n' "${LEGACY_PUID:-$HOST_UID}" >> "$PROJECT_DIR/.env"
-fi
-if ! grep -q '^PGID=' "$PROJECT_DIR/.env"; then
-  LEGACY_PGID="$(grep -E '^FTP_HOST_GID=[0-9]+$' "$PROJECT_DIR/.env" | tail -n1 | cut -d= -f2- || true)"
-  printf 'PGID=%s\n' "${LEGACY_PGID:-$HOST_GID}" >> "$PROJECT_DIR/.env"
-fi
+with locked_env_file(project / ".env", write=True) as source:
+    original = source.read()
+    content = original.removeprefix(codecs.BOM_UTF8)
+    locator = "MEOWHOME_HOST_PROJECT_DIR"
+    canonical = env_assignments(content, ("PUID", "PGID", locator))
+    omitted = set()
+    additions = []
+    collapsed = []
+    for key, legacy, fallback in (("PUID", "FTP_HOST_UID", sys.argv[2]),
+                                  ("PGID", "FTP_HOST_GID", sys.argv[3])):
+        entries = canonical.get(key, [])
+        selected = entries or env_assignments(content, (legacy,)).get(legacy, [])
+        if any(entry.exported or entry.separator != "=" for entry in selected):
+            raise SystemExit(f"{key} requires a direct assignment")
+        value = selected[-1].value if selected else fallback
+        if not re.fullmatch(r"[0-9]{1,10}", value) or int(value) >= 2**32-1:
+            raise SystemExit(f"Invalid project identity for {key}")
+        if not entries:
+            additions.append(f"{key}={value}".encode("ascii"))
+        if len(entries) > 1:
+            omitted.update(entry.line for entry in entries[:-1])
+            collapsed.append(key)
+    # The installation path is the one setting owned by the installer.
+    locations = canonical.get(locator, [])
+    literal = dotenv_literal(str(project)).encode("utf-8")
+    if (len(locations) != 1 or content[slice(*locations[0].span)] != literal
+            or locations[0].exported or locations[0].separator != "="):
+        omitted.update(entry.line for entry in locations)
+        additions.append(locator.encode("ascii") + b"=" + literal)
+    newline = b"\r\n" if b"\r\n" in content else b"\n"
+    updated = b"\n".join(line for index, line in enumerate(content.split(b"\n")) if index not in omitted)
+    if additions:
+        if updated and not updated.endswith(b"\n"):
+            updated += newline
+        updated += newline.join(additions) + newline
+    if original.startswith(codecs.BOM_UTF8):
+        updated = codecs.BOM_UTF8 + updated
+    replace_locked_env(source, original, updated)
+    for key in collapsed:
+        print(f"[upgrade] Duplicate {key} entries collapsed; retained the last assignment.")
+PY_INSTALL_IDS
 
 # Preserve published port settings from older managed Compose files before the
 # installer replaces the managed core file. This is best-effort and only fills
@@ -294,33 +338,29 @@ IFS='|' read -r LEGACY_PMA_BIND LEGACY_PMA_PORT <<< "$(legacy_port_mapping phpmy
 IFS='|' read -r LEGACY_FTP_BIND LEGACY_FTP_PORT <<< "$(legacy_port_mapping ftp 21 0.0.0.0 21)"
 
 # .env: neue Keys ergaenzen (falls fehlt) – ueberschreibt NICHT bestehende Werte
-append_env_if_missing() {
-  local key="$1"
-  local value="$2"
-  if ! grep -qE "^${key}=" "$PROJECT_DIR/.env"; then
-    printf '\n%s=%s\n' "$key" "$value" >> "$PROJECT_DIR/.env"
-  fi
-}
+python3 -IB - "$PROJECT_DIR" \
+  "HTTP_BIND=$LEGACY_HTTP_BIND" "HTTP_PORT=$LEGACY_HTTP_PORT" \
+  "HTTPS_BIND=$LEGACY_HTTPS_BIND" "HTTPS_PORT=$LEGACY_HTTPS_PORT" \
+  "PHPMYADMIN_BIND=$LEGACY_PMA_BIND" "PHPMYADMIN_PORT=$LEGACY_PMA_PORT" \
+  "FTP_BIND=$LEGACY_FTP_BIND" "FTP_PORT=$LEGACY_FTP_PORT" \
+  CERTBOT_ENABLED=true DNS_UPDATER_ENABLED=true ACME_CHALLENGE=dns DNS_PROVIDER=cloudflare \
+  LE_ACCOUNT= CERTBOT_RETRY_SECONDS=300 MEOWHOME_UI_BIND=127.0.0.1 MEOWHOME_UI_PORT=9090 \
+  MEOWHOME_UI_USER=admin MEOWHOME_UI_PASS=admin MEOWHOME_WEB_EXTERNAL_NETWORKS= <<'PY_DEFAULTS'
+from pathlib import Path
+import sys
+project = Path(sys.argv[1])
+sys.path.insert(0, str(project / "tools"))
+from runtime_engine import env_key_counts, locked_env_file, replace_locked_env
 
-append_env_if_missing "HTTP_BIND" "$LEGACY_HTTP_BIND"
-append_env_if_missing "HTTP_PORT" "$LEGACY_HTTP_PORT"
-append_env_if_missing "HTTPS_BIND" "$LEGACY_HTTPS_BIND"
-append_env_if_missing "HTTPS_PORT" "$LEGACY_HTTPS_PORT"
-append_env_if_missing "PHPMYADMIN_BIND" "$LEGACY_PMA_BIND"
-append_env_if_missing "PHPMYADMIN_PORT" "$LEGACY_PMA_PORT"
-append_env_if_missing "FTP_BIND" "$LEGACY_FTP_BIND"
-append_env_if_missing "FTP_PORT" "$LEGACY_FTP_PORT"
-append_env_if_missing "CERTBOT_ENABLED" "true"
-append_env_if_missing "DNS_UPDATER_ENABLED" "true"
-append_env_if_missing "ACME_CHALLENGE" "dns"
-append_env_if_missing "DNS_PROVIDER" "cloudflare"
-append_env_if_missing "LE_ACCOUNT" ""
-append_env_if_missing "CERTBOT_RETRY_SECONDS" "300"
-append_env_if_missing "MEOWHOME_UI_BIND" "127.0.0.1"
-append_env_if_missing "MEOWHOME_UI_PORT" "9090"
-append_env_if_missing "MEOWHOME_UI_USER" "admin"
-append_env_if_missing "MEOWHOME_UI_PASS" "admin"
-append_env_if_missing "MEOWHOME_WEB_EXTERNAL_NETWORKS" ""
+with locked_env_file(project / ".env", write=True) as source:
+    original = source.read()
+    declared = env_key_counts(original)
+    missing = [pair.encode("utf-8") for pair in sys.argv[2:] if pair.partition("=")[0] not in declared]
+    if missing:
+        newline = b"\r\n" if b"\r\n" in original else b"\n"
+        suffix = b"" if not original or original.endswith(b"\n") else newline
+        replace_locked_env(source, original, original + suffix + newline.join(missing) + newline)
+PY_DEFAULTS
 
 # Private capability tokens for the internal control adapter. The browser UI
 # receives the admin token; Certbot receives a separate reload-only token.
@@ -328,39 +368,70 @@ CONTROL_TOKEN_FILE="$PROJECT_DIR/control/control.token"
 CERTBOT_CONTROL_TOKEN_FILE="$PROJECT_DIR/control/certbot.token"
 for token_file in "$CONTROL_TOKEN_FILE" "$CERTBOT_CONTROL_TOKEN_FILE"; do
   if [ ! -s "$token_file" ]; then
-    python3 -c 'import secrets; print(secrets.token_urlsafe(48))' > "$token_file"
+    (umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(48))' > "$token_file")
   fi
   chmod 600 "$token_file"
 done
-CONTROL_UID="$(grep -E '^PUID=' "$PROJECT_DIR/.env" | tail -n1 | cut -d= -f2)"
-CONTROL_GID="$(grep -E '^PGID=' "$PROJECT_DIR/.env" | tail -n1 | cut -d= -f2)"
 chmod 700 "$PROJECT_DIR/control"
+CONTROL_OWNER=""
 if [ "$(id -u)" = "0" ]; then
-  chown "${CONTROL_UID}:${CONTROL_GID}" "$PROJECT_DIR/control" "$CONTROL_TOKEN_FILE" "$CERTBOT_CONTROL_TOKEN_FILE"
-fi
-
-render_web_external_networks() {
-  local compose_file="$PROJECT_DIR/docker-compose.yml"
-  local raw names=() name web_block="" top_block=""
-  raw="$(grep -E '^MEOWHOME_WEB_EXTERNAL_NETWORKS=' "$PROJECT_DIR/.env" | tail -n1 | cut -d= -f2- || true)"
-  IFS=',' read -r -a names <<< "$raw"
-  for name in "${names[@]}"; do
-    name="$(printf '%s' "$name" | xargs)"
-    [ -z "$name" ] && continue
-    if [[ ! "$name" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-      echo "ERROR: invalid external Docker network name: $name" >&2
-      exit 1
-    fi
-    if [ -z "$web_block" ]; then
-      web_block=$'    networks:\n      - default'
-    fi
-    web_block+=$'\n      - '"$name"
-    top_block+=$'  '"$name"$':\n    external: true\n    name: '"$name"$'\n'
-  done
-  python3 - "$compose_file" "$web_block" "$top_block" <<'PY_RENDER'
+  CONTROL_OWNER="$(python3 -IB - "$PROJECT_DIR" <<'PY_CONTROL_OWNER'
 from pathlib import Path
 import sys
-path=Path(sys.argv[1]); web=sys.argv[2]; top=sys.argv[3]
+project = Path(sys.argv[1])
+sys.path.insert(0, str(project / "tools"))
+from vhost_transactions import operator_ids
+uid, gid = operator_ids(project)
+print(f"{uid}:{gid}")
+PY_CONTROL_OWNER
+)"
+  chown "$CONTROL_OWNER" "$PROJECT_DIR/control" "$CONTROL_TOKEN_FILE" "$CERTBOT_CONTROL_TOKEN_FILE"
+  if [[ "$FRESH_ENV" == 1 ]]; then
+    chown --no-dereference "$CONTROL_OWNER" "$PROJECT_DIR/.env"
+  fi
+fi
+
+# A preconfigured target can already contain an override or user data. Hand off
+# each newly created runtime directory without traversing or chmod'ing existing trees.
+create_runtime_dir() {
+  local path="$PROJECT_DIR/$1" mode="$2"
+  if [[ ! -e "$path" && ! -L "$path" ]]; then
+    mkdir -m "$mode" -- "$path"
+    if [[ -n "${CONTROL_OWNER:-}" ]]; then
+      chown --no-dereference "$CONTROL_OWNER" "$path"
+      chmod "$mode" "$path"
+    fi
+  fi
+}
+create_runtime_dir apache 0755
+create_runtime_dir apache/vhosts 2775
+create_runtime_dir apache/snippets 0755
+create_runtime_dir htdocs 2775
+create_runtime_dir ftp 0755
+create_runtime_dir ftp/data 0755
+create_runtime_dir ftp/data/users.d 0755
+create_runtime_dir ftp/ssl 0755
+create_runtime_dir letsencrypt 0755
+create_runtime_dir state 0700
+create_runtime_dir backups 0700
+
+render_web_external_networks() {
+  python3 -IB - "$PROJECT_DIR" <<'PY_RENDER'
+from pathlib import Path
+import re
+import sys
+project = Path(sys.argv[1])
+sys.path.insert(0, str(project / "tools"))
+from runtime_engine import read_env
+
+key = "MEOWHOME_WEB_EXTERNAL_NETWORKS"
+raw = read_env(project / ".env", strict_keys=(key,), allow_repeated=True).get(key, "")
+names = list(dict.fromkeys(name.strip() for name in raw.split(",") if name.strip()))
+if any(not re.fullmatch(r"[A-Za-z0-9_.-]+", name) for name in names):
+    raise SystemExit("ERROR: invalid external Docker network name")
+web = "    networks:\n      - default" + "".join("\n      - " + name for name in names) if names else ""
+top = "\n".join(f"  {name}:\n    external: true\n    name: {name}" for name in names)
+path = project / "docker-compose.yml"
 s=path.read_text()
 s=s.replace('#__MEOWHOME_WEB_EXTERNAL_NETWORKS__', web)
 s=s.replace('#__MEOWHOME_TOP_LEVEL_EXTERNAL_NETWORKS__', top.rstrip())
@@ -374,6 +445,8 @@ PY_RENDER
 if [ "$CLEAN_INSTALL" = "1" ] && [ ! -e "$PROJECT_DIR/htdocs/example.com/index.php" ]; then
   mkdir -p "$PROJECT_DIR/htdocs/example.com"
   cp "$SCRIPT_DIR/assets/htdocs/example.com/index.php" "$PROJECT_DIR/htdocs/example.com/index.php"
+  chmod 2775 "$PROJECT_DIR/htdocs" "$PROJECT_DIR/htdocs/example.com"
+  chmod 0664 "$PROJECT_DIR/htdocs/example.com/index.php"
 fi
 
 # ----------------------------
@@ -426,8 +499,9 @@ chmod +x "$PROJECT_DIR/ftp/build-ftps-pem.sh"
 # ----------------------------
 # Tools: FTP Tool (SQLite + apply) - FIXED VERSION
 # ----------------------------
-cp "$SCRIPT_DIR/assets/tools/ftp/meowftp.py" "$PROJECT_DIR/tools/ftp/meowftp.py"
-chmod +x "$PROJECT_DIR/tools/ftp/meowftp.py"
+install -m 0755 "$SCRIPT_DIR/assets/tools/ftp/meowftp.py" "$PROJECT_DIR/tools/ftp/meowftp.py"
+install -m 0644 "$SCRIPT_DIR/assets/tools/ftp/runtime_state.py" "$PROJECT_DIR/tools/ftp/runtime_state.py"
+cp "$SCRIPT_DIR/assets/tools/ftp/tls.py" "$PROJECT_DIR/tools/ftp/tls.py"
 
 # ----------------------------
 # Debug Scripts fuer FTP
@@ -454,6 +528,8 @@ if [ -d "$SCRIPT_DIR/meowhome-ui" ]; then
   mkdir -p "$PROJECT_DIR/meowhome-ui"
   # copy (inkl. Unterordner)
   cp -a "$SCRIPT_DIR/meowhome-ui/." "$PROJECT_DIR/meowhome-ui/"
+  mkdir -p "$PROJECT_DIR/meowhome-ui/assets/tools"
+  cp "$SCRIPT_DIR/assets/tools/vhost_names.py" "$SCRIPT_DIR/assets/tools/vhost_transactions.py" "$SCRIPT_DIR/assets/tools/hosting.py" "$SCRIPT_DIR/assets/tools/hosting_storage.py" "$SCRIPT_DIR/assets/tools/runtime_engine.py" "$PROJECT_DIR/meowhome-ui/assets/tools/"
 
   # Stelle sicher, dass der Platzhalter existiert
   if ! grep -q "#__MEOWHOME_UI_SERVICE__" "$PROJECT_DIR/docker-compose.yml"; then
@@ -478,11 +554,16 @@ fi
 if [ -d "$SCRIPT_DIR/meowhome-control" ]; then
   mkdir -p "$PROJECT_DIR/meowhome-control"
   cp -a "$SCRIPT_DIR/meowhome-control/." "$PROJECT_DIR/meowhome-control/"
+  mkdir -p "$PROJECT_DIR/meowhome-control/assets/tools"
+  cp "$SCRIPT_DIR/assets/tools/vhost_names.py" "$SCRIPT_DIR/assets/tools/vhost_transactions.py" "$SCRIPT_DIR/assets/tools/hosting.py" "$SCRIPT_DIR/assets/tools/hosting_storage.py" "$SCRIPT_DIR/assets/tools/runtime_engine.py" "$PROJECT_DIR/meowhome-control/assets/tools/"
 fi
 
 # ----------------------------
 # web/Dockerfile (Apache)
 # ----------------------------
+mkdir -p "$PROJECT_DIR/meowhome-storage/assets/tools"
+cp "$SCRIPT_DIR/meowhome-storage/Dockerfile" "$SCRIPT_DIR/meowhome-storage/helper.py" "$PROJECT_DIR/meowhome-storage/"
+cp "$SCRIPT_DIR/assets/tools/hosting_storage.py" "$PROJECT_DIR/meowhome-storage/assets/tools/"
 cp "$SCRIPT_DIR/assets/web/Dockerfile" "$PROJECT_DIR/web/Dockerfile"
 
 # ----------------------------
@@ -536,84 +617,53 @@ if [ "$CLEAN_INSTALL" = "1" ] && [ "$(id -u)" = "0" ]; then
   chown -R "${HOST_UID}:${HOST_GID}" "$PROJECT_DIR"
 fi
 
-# ----------------------------
-# Abschluss
-# ----------------------------
-cat <<OUT
+if (( START )); then
+  if python3 -B "$PROJECT_DIR/tools/meowhome.py" --project "$PROJECT_DIR" up --build; then
+    echo "MeowHome stack started."
+  else
+    status=$?
+    printf 'MeowHome was installed in %s, but startup failed. After fixing the error, run:\n' "$PROJECT_DIR" >&2
+    printf '  cd %q && ./tools/meowhome.py up --build\n' "$PROJECT_DIR" >&2
+    exit "$status"
+  fi
+fi
 
-================================================================
-✅ MeowHome erfolgreich erstellt/aktualisiert!
-================================================================
+if [ -f "$SCRIPT_DIR/meowhome-ui/Dockerfile" ]; then
+  python3 -IB - "$PROJECT_DIR" <<'PY_DASHBOARD'
+from ipaddress import ip_address
+import os
+from pathlib import Path
+import re
+import sys
 
-Installation: $PROJECT_DIR
+project = Path(sys.argv[1])
+sys.path.insert(0, str(project / "tools"))
+from runtime_engine import read_env
 
-WICHTIGE SCHRITTE:
-==================
+keys = ("MEOWHOME_UI_BIND", "MEOWHOME_UI_PORT")
+try:
+    env = read_env(project / ".env", strict_keys=keys, allow_repeated=True)
+    bind = ip_address(os.environ.get(keys[0], env.get(keys[0])) or "127.0.0.1")
+    port = os.environ.get(keys[1], env.get(keys[1])) or "9090"
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise ValueError("invalid dashboard port")
+except (OSError, ValueError):
+    print("Web UI address: see MEOWHOME_UI_BIND and MEOWHOME_UI_PORT in the project .env.")
+else:
+    host = bind.compressed
+    if bind.is_unspecified:
+        host = "127.0.0.1" if bind.version == 4 else "::1"
+    if bind.version == 6:
+        host = f"[{host}]"
+    print(f"Web UI: http://{host}:{port}")
+print("Login: see MEOWHOME_UI_USER and MEOWHOME_UI_PASS in the private project .env file.")
+PY_DASHBOARD
+fi
 
-WebUI: http://127.0.0.1:9090
-Login: MEOWHOME_UI_USER + das konfigurierte Passwort.
-Bei einer frischen Installation wurde das zufaellige Initialpasswort oben einmal ausgegeben.
-Bestehende Login-Daten werden bei Upgrades nicht automatisch geaendert.
-
-1️⃣  KONFIGURATION
-   nano $PROJECT_DIR/.env
-
-   Wichtig:
-   - DOMAINS
-   - LE_EMAIL
-   - LE_ACCOUNT (optional; bei Erstinstallation leer lassen.
-     Nur setzen wenn certbot "Please choose an account" meldet.
-     Die Account-IDs stehen dann im Log: docker logs -f meowhome_certbot)
-   - CERTBOT_ENABLED / DNS_UPDATER_ENABLED (optional)
-   - ACME_CHALLENGE (dns=default / http=fallback)
-   - CLOUDFLARE_API_TOKEN (nur noetig wenn ACME_CHALLENGE=dns oder DNS_UPDATER_ENABLED=true)
-   - FTP_PUBLIC_HOST (oeffentliche IP/Domain!)
-   - DB Passwoerter: bei Neuinstallation zufaellig erzeugt und in .env gespeichert
-   - Certbot/DNS sind bei Neuinstallation aus; nach Konfiguration gezielt aktivieren
-   - FTP ist an localhost gebunden; vor LAN/Internet-Freigabe FTPS konfigurieren
-
-2️⃣  PORTS PRUeFEN
-   - 80, 443 (HTTP/HTTPS)
-   - 21 (FTP)
-   - 21000-21010 (FTP Passive)
-
-   Hinweis:
-   - ACME_CHALLENGE=http benoetigt Port 80 extern erreichbar
-   - HTTP-01 unterstuetzt KEIN Wildcard (*.domain)
-
-3️⃣  SYSTEM STARTEN
-   cd $PROJECT_DIR
-   docker compose up -d --build
-
-4️⃣  FTP BENUTZER ERSTELLEN
-   cd $PROJECT_DIR
-   ./tools/ftp/meowftp.py add webmaster example.com
-   ./tools/ftp/meowftp.py add admin "" --allow-all
-   sudo ./tools/ftp/meowftp.py apply
-
-5️⃣  ZERTIFIKATE
-   docker logs -f meowhome_certbot
-
-   Ohne Cloudflare:
-   - DNS_UPDATER_ENABLED=false
-   - ACME_CHALLENGE=http
-   - (Wildcard geht dann nicht)
-
-   Fuer FTPS (nach erfolgreicher Cert-Erstellung):
-   ./ftp/build-ftps-pem.sh example.com
-   Dann in .env: FTP_TLS=YES setzen
-   docker compose restart ftp
-
-NUeTZLICHE BEFEHLE:
-==================
-docker compose ps
-docker compose logs -f
-./tools/warmup.sh
-./tools/permissions_hardening.sh --apply
-sudo ./tools/backup/backup.sh        # without htdocs
-sudo ./tools/backup/backup.sh --with-htdocs
-$PROJECT_DIR/tools/backup/restore.sh $PROJECT_DIR/backups/meowhome-backup-YYYYmmdd-HHMMSS.tar.gz
-
-
-
-OUT
+printf 'Installation: %s\n' "$PROJECT_DIR"
+if (( ! START )); then
+  printf 'Start: cd %q && ./tools/meowhome.py up --build\n' "$PROJECT_DIR"
+fi
+if [ -f "$SCRIPT_DIR/meowhome-ui/Dockerfile" ]; then
+  echo 'Im Dashboard kannst du Websites, FTP-Zugänge und Cloudflare-Zertifikate einrichten.'
+fi

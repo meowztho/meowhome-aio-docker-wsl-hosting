@@ -21,9 +21,16 @@ class SiteSettingsTests(unittest.TestCase):
         self.base=pathlib.Path(self.tmp.name)
         self.vhosts=self.base/'vhosts'
         self.vhosts.mkdir()
+        snippets=self.base/'apache'/'snippets'
+        snippets.mkdir(parents=True)
+        for name in ('ssl-common.conf','php-fpm.conf'):
+            (snippets/name).write_text('# fixture\n',encoding='utf-8')
         self.patcher=patch.object(ui,'VHOST_DIR',str(self.vhosts))
         self.patcher.start()
         self.addCleanup(self.patcher.stop)
+        project_patch=patch.object(ui,'PROJECT_DIR',str(self.base))
+        project_patch.start()
+        self.addCleanup(project_patch.stop)
 
     def add_site(self,host='app.example.com',kind='website',aliases=(),php=True,proxy='',cert='example.com'):
         path=self.vhosts/(host+'.conf')
@@ -79,30 +86,27 @@ class SiteSettingsTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code,409)
         self.assertEqual(path.read_bytes(),before)
 
-    def test_apply_and_apache_rollback(self):
+    def test_apply_uses_control_transaction_and_does_not_write_locally(self):
         path=self.add_site()
-        before=path.read_text()
-        revision=hashlib.sha256(path.read_bytes()).hexdigest()
+        before=path.read_bytes()
+        revision=hashlib.sha256(before).hexdigest()
         with patch.object(ui,'certificate_inventory',return_value=CERTS), \
-             patch.object(ui,'ensure_vhost_control_plane_metadata'), \
-             patch.object(ui,'apache_test_and_reload',return_value={'ok':True}) as reload, \
-             patch.object(ui,'audit_event'):
+             patch.object(ui,'vhost_apply_transaction') as apply:
             result=ui.site_settings_save('app.example.com',revision=revision,aliases='www.example.com',php=None,cert_domain='keep',user='admin',_csrf=None)
         self.assertEqual(result.status_code,303)
-        self.assertIn('ServerAlias www.example.com',path.read_text())
-        self.assertNotIn('php-fpm.conf',path.read_text())
-        self.assertTrue(reload.called)
-        changed=path.read_text()
+        expected=ui.generate_site_vhost('app.example.com',['www.example.com'],'website',False,'','example.com')
+        apply.assert_called_once_with('app.example.com.conf',revision,expected,'admin','site_settings_save')
+        self.assertEqual(path.read_bytes(),before)
+
+    def test_control_apply_failure_renders_error(self):
+        path=self.add_site()
+        revision=hashlib.sha256(path.read_bytes()).hexdigest()
         with patch.object(ui,'certificate_inventory',return_value=CERTS), \
-             patch.object(ui,'ensure_vhost_control_plane_metadata'), \
-             patch.object(ui,'apache_test_and_reload',side_effect=[{'ok':False},{'ok':True}]) as reload, \
-             patch.object(ui,'audit_event') as audit:
-            result=ui.site_settings_save('app.example.com',revision=hashlib.sha256(path.read_bytes()).hexdigest(),aliases='',php=None,cert_domain='keep',user='admin',_csrf=None)
+             patch.object(ui,'vhost_apply_transaction',side_effect=HTTPException(status_code=400,detail='apply failed')):
+            result=ui.site_settings_save('app.example.com',revision=revision,aliases='www.example.com',php=None,cert_domain='keep',user='admin',_csrf=None)
         self.assertEqual(result.status_code,400)
-        self.assertEqual(path.read_text(),changed)
-        self.assertEqual(reload.call_count,2)
-        self.assertFalse(audit.call_args.args[3])
-        self.assertNotEqual(path.read_text(),before)
+        self.assertIn('apply failed',result.body.decode())
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),revision)
 
     def test_noop_does_not_rewrite_or_reload(self):
         path=self.add_site()

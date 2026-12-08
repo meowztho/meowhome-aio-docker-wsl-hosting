@@ -1,5 +1,303 @@
 # Changelog
 
+## v2.9.7-dev.1 — Unreleased development
+
+- Unreleased development after the frozen Private Stable 2.9.6.
+- [WSL acceptance on 3 December 2026](docs/verification-records.md#unified-hosting-2026-12-03)
+  covers the installer, dashboard, permissions and private recovery.
+- The customer dashboard can set project storage and runtime slot limits before
+  the first customer and shows usage from the same registry as the CLI.
+- Operators can reserve an individual customer's storage size and inode limit
+  from the dashboard and prepare its filesystem there. Exact retries reuse
+  the existing reservation and preserve files on a prepared image.
+  MeowHome verifies that ext4 can enforce both limits before reserving space.
+  [Two-customer dashboard acceptance](docs/verification-records.md#customer-dashboard-2026-12-05)
+- Operators can suspend a customer from the dashboard, inspect the last
+  confirmed shutdown or retry a pending stop initiated by the dashboard or CLI.
+- The local installer accepts `--start`, prints the configured dashboard
+  address and starts in single mode with optional public DNS and TLS settings.
+  The admin dashboard can configure Cloudflare issuance, manage customers and
+  reserve their site names. Health offers per-service actions and a read-only
+  review of private FTP access and webroot ownership.
+- When a target already contains an override, the installer gives newly created
+  configuration, FTP, state and web directories to the operator. Bind paths
+  preserve literal dollar signs and spaces during installation and recovery.
+- The access review identifies missing directory permissions for the configured
+  PHP/FTP identity even when ownership matches. It flags extended access ACLs
+  for inspection when evaluating group or other permissions. FTP diagnostics
+  also open the correct database when the installation path contains a literal
+  `#`, `?` or percent sign.
+- Control addresses services in its own Compose project. FTP apply, private
+  database dump and restore identify their container through the same project's
+  Compose service, including when a container has a custom name.
+- Private restore keeps the destination's Compose project name and checks its
+  existing containers before stopping services. Recovery into a second project
+  on the same engine preserves the running source and its newer database rows.
+- Database accounts created in the dashboard receive a verified grant for the
+  selected schema, including literal underscores in its name. The dashboard
+  lists older wildcard grants separately. Operators can generate and save the
+  new password in their browser before submitting the form.
+- Setup checks changed database credentials against the existing MariaDB before
+  saving them, or verifies a fresh installation with an empty database directory.
+  Compose and the installed credential readers preserve literal password characters.
+- Private FTP account creation, apply and restore now preserve existing webroot
+  ownership and permissions, including the setgid bit. Each new path component
+  gets the configured owner and group and mode 2775. Existing homes with
+  different metadata produce a diagnostic pointing to the explicit repair.
+  The release checks require a complete Linux suite with real Docker
+  integrations and a separate unprivileged run. The [WSL acceptance record](docs/verification-records.md#private-ftp-permissions-2026-11-27)
+  covers PHP and FTPS editing the same files on fresh installation, after
+  private permission repair and after recovery.
+- Fresh installations write the generated admin password directly to the
+  owner-only project `.env`. Installer output points the operator to that
+  file. Installation rejects root UID or GID before creating the project.
+  Upgrades preserve quoted and commented operator IDs, including legacy FTP
+  settings, and use the same IDs for the control-token files.
+  The installer preserves existing Compose settings written with whitespace
+  and multiline values. Customer runtime preparation, web startup and
+  `doctor` accept quoted operator IDs with trailing comments.
+- Private backups created by root now honor quoted operator IDs and hand a
+  newly created backup directory to the same owner. The installer prepares
+  that directory before Compose starts. Backup and restore pass the configured
+  MariaDB password by environment variable. Restore validates quoted FTPS
+  settings and relocates the project path in staging while preserving
+  unrelated multiline configuration.
+  The private archive contains a consistent SQLite snapshot of the FTP
+  accounts, including committed changes in WAL mode. Restore also handles
+  older archives containing a separate SQLite journal.
+  The [WSL recovery test](docs/verification-records.md#private-backup-recovery-2026-11-26)
+  recovered a database row into a fresh MariaDB and checked archive access as
+  the configured WSL operator.
+- Added operator commands to reserve a customer's FTP resource, create a
+  disabled login for its sites, inspect or replace its site assignments, rotate
+  its password and enable or disable logins. Changes use the account revision
+  and require a suspended customer on
+  the pinned multi-mode installation. The [operator guide](docs/MULTITENANCY.md#ftp-konto-einem-kunden-zuordnen)
+  includes the installed commands. An [FTPS client test](docs/verification-records.md#ftp-account-refresh-2026-11-25)
+  covered a password change, site reassignment, disabling an account and a
+  second customer's uninterrupted connection.
+- The multi-mode admin dashboard lists FTP accounts by customer, including
+  site names, desired login state, revision and unused reservations. The
+  installed CLI exposes that view through `hosting ftp-accounts CUSTOMER_ID`.
+- The operator can reserve an FTP resource, create its login, change the
+  password and enable or disable the desired login from the same dashboard.
+  Each account change checks ownership while the selected customer is suspended.
+  Operators can replace the site assignments of a suspended customer's FTP
+  account in the dashboard. The CLI checks the selected customer and the
+  displayed account revision before updating the assignments.
+- The private FTP and VHost tools handle quoted project user and group IDs
+  with trailing comments in `.env`. The installed account CLI checks file
+  ownership and mode when creating the project's credential database.
+- `hosting ftp-endpoint-check` reports which assigned customer FTPS ports
+  overlap configured or effective Docker TCP bindings, including fixed
+  mappings on stopped containers.
+- Fresh private installs set the seed webroot permissions explicitly. With a
+  restrictive installer umask, a [WSL HTTP test](docs/verification-records.md#private-install-permissions-2026-11-24)
+  verified static files, PHP-FPM and owner writes. A [private FTPS round trip](docs/verification-records.md#private-ftp-permissions-2026-11-24)
+  verified that FTP, PHP and the WSL operator could edit the same file.
+  The explicit private repair
+  preserves file executability, ACL restrictions on named principals and mount
+  boundaries. It requires configured non-root user and group IDs.
+- Added per-customer FTPS port assignments and explicit migration to schema 8.
+  The local operator CLI checks collisions with private services and other
+  customer assignments. Inactive FTP preparation and update use the desired
+  passive range. Recovery retains the applied range. The [installed CLI test](docs/verification-records.md#ftp-installed-2026-11-20)
+  covered distinct assignments, overlap refusal, release and recovery.
+  Private Compose port publishing and vsftpd use matching defaults when a
+  passive range is absent or blank. The [FTPS transfer test](docs/verification-records.md#ftp-bundle-2026-11-24)
+  verified uploads, downloads, account revocation and access for the unaffected
+  customer using manually started services.
+  An [installed FTP run under umask 077](docs/verification-records.md#ftp-installed-2026-11-24)
+  verified that a conflicting private port prevents updating the customer's
+  bundle and that suspended accounts cannot log in over TLS.
+- Added optional project limits in `.env` for reserved storage
+  (`MEOWHOME_CUSTOMER_STORAGE_BUDGET_MIB`) and managed runtime slots
+  (`MEOWHOME_CUSTOMER_RUNTIME_SLOTS`). Omitted or blank values preserve prior
+  defaults. Active runtimes, pending activations and pending physical shutdowns
+  occupy a slot. Exact retries of current requests survive cap reductions.
+  `hosting capacity --json` reports project limits and registry usage without
+  Docker. Windows disk headroom and host-wide load are outside this accounting.
+- Added installed `hosting runtime-start-web` for a prepared web-only customer.
+  The scoped start verifies Apache, PHP-FPM and MariaDB before activating
+  customer policy. Exact retry returns the current receipt without restarting
+  services. The local `hosting runtime-health-web` command checks current
+  readiness. After an operator suspension completes, issue a fresh start with
+  the current suspended revision and a new request ID. FTPS activation,
+  automatic boot, customer backup and public ingress remain pending.
+  The [installed WSL/Docker Desktop start test](docs/verification-records.md#managed-web-start-2026-11-19)
+  passed on 2026-11-19. The [follow-up permissions test](docs/verification-records.md#managed-web-start-2026-11-20)
+  verified that a missing group write bit prevents startup for the affected
+  site and that correcting it restores access to its existing PHP and SQL data.
+- Added a read-only installed `hosting runtime-check-web` command for a suspended
+  web-only customer. It compares the prepared bundle with current definitions
+  and checks the ext4 image geometry, Docker network ownership, isolation
+  settings and references. It verifies the existing loop association and local
+  volume declaration without mounting a customer volume or starting services.
+  The [installed two-customer test](docs/verification-records.md#web-preflight-2026-11-18)
+  passed 32 checks and records the separate missing/wrong-attachment cases.
+- Ordinary private backup and restore now refuse customer registry or runtime
+  state before touching Docker. This also covers registry-only installations,
+  where restoring an old session database could undo revocation.
+- The admin dashboard can enable local multi mode after the operator confirms
+  the selected Docker Desktop engine. The installed CLI verifies the pin and
+  writes the two policy settings under the shared `.env` lock. The dashboard
+  can also save or clear a future customer portal VHost in `.env`.
+  The selection is checked against the current generated VHosts and does not
+  change routing or enable customer logins. A [fresh UI container test](docs/verification-records.md#portal-selection-2026-11-18)
+  verified save, reload, clear and unchanged WSL file ownership, mode and inode.
+  The [fresh dashboard installation test](docs/verification-records.md#dashboard-hosting-mode-2026-11-20)
+  exercised engine confirmation and portal selection through the browser.
+- Added explicit schema-7 managed lifecycle intents and policy-first suspension.
+  `hosting runtime-stop` and managed `hosting suspend` stop and remove verified
+  customer services through a scoped Compose project, preserving storage and
+  configuration. Engine failure retains pending shutdown and a structured partial
+  result. `runtime-state` reads that intent without Docker. The fixed admin stop
+  route uses the same CLI. The [71-check Docker Desktop probe](docs/verification-records.md#managed-stop-2026-11-18)
+  covered retries, foreign mount references, unchanged B and cleanup.
+- Added opt-in installed inactive FTP preparation, explicit web-to-FTP bundle
+  upgrade and generation-checked update through the existing CLI/control path.
+  Existing credentials come from the selected project's read-only FTP snapshot;
+  suspended customers receive no logins or site mounts. Current certificates
+  are validated before preparation/update. Recovery follows the recorded bundle
+  version, preserving auth and certificate bytes regardless of the global toggle.
+  Fresh reference checks precede each physical step. Activation, public ports,
+  renewal, boot, customer backup and dashboard/portal integration remain pending.
+  The [48-check installed FTP probe](docs/verification-records.md#ftp-installed-2026-11-11)
+  passed on Docker Desktop/WSL; 136 focused root tests passed. Pending replacement
+  intents are checked before creating sites or changing FTP state, including
+  interrupted web-to-FTP upgrades.
+- Unified FTPS certificate snapshot validation for the private PEM builder and
+  future customer callers. It publishes the bytes actually validated and keeps
+  certificate reads within the selected Let's Encrypt lineage. Endpoint callers
+  can require trusted hostname/SAN/time/server-purpose validation. Restore uses
+  the current validator, including when an archive contains older tooling.
+  Public endpoint activation and renewal reconciliation remain pending.
+- Extended the existing protected bundle publisher with strict FTP files and
+  generation metadata. Version-1 bundles remain compatible; the same atomic
+  replacement preserves SQL secrets through FTP upgrades and refuses downgrades
+  that would remove FTP. Composition checks the shared volume and completed auth
+  identity/digest. A [79-check disposable probe](docs/verification-records.md#ftp-bundle-2026-11-11)
+  starts from published Compose files and verifies FTP updates, credential
+  revocation and continued operation of the second customer.
+- Customer FTP snapshots now read the existing database without initialization,
+  migration or permission changes, retaining committed WAL visibility and
+  rejecting missing/incomplete schemas before runtime projection.
+- Added fixed admin-only control POST routes for inactive runtime preparation,
+  recovery, configuration inspection and replacement through the installed CLI.
+  The pinned engine verifies the control mount and Compose project. The configured
+  WSL path supplies daemon binds and volume identity. Fresh host account checks
+  and an ephemeral read-only host path resolver preserve collision and bind alias
+  checks from control. Only the exact verified management bind is exempt from the
+  update guard. Customer configuration and volume references still block it.
+  The [disposable Docker Desktop / WSL probe](docs/verification-records.md#control-runtime-2026-11-10)
+  passed 53 checks, including HTTP authorization and external bind alias refusal.
+  Dashboard integration, the customer HTTP portal and its authentication
+  integration, application activation, boot and customer
+  backup/restore remain open.
+- Added validated `hosting runtime-config` manifest metadata and explicit offline
+  `hosting runtime-update` for existing suspended-v2 web/PHP/DB bundles. Revision/
+  digest preconditions, complete container-reference guards, journaled atomic
+  Linux directory exchange and exact SQL-secret preservation support retries.
+  The original 37-check installed CLI probe verified blocked references and stale
+  digests, exact retries, updated and new site HTTP/PHP, and unchanged B.
+- Added offline inspection and generation-checked refresh to the internal FTP
+  state helper. Atomic Linux directory exchange and request-bound intent support
+  exact retries while preserving initial state, vsftpd configuration and web
+  data. The [70-check Docker Desktop / WSL probe](docs/verification-records.md#ftp-refresh-2026-11-11)
+  verified real FTPS credential changes and isolation. No containers or volumes
+  remained, and private-container metadata stayed unchanged. Active auth
+  reconciliation, activation/boot, public TLS and customer backup/restore remain
+  open.
+- Added an internal v2 FTP projection through the existing runtime/shared-auth
+  owners and a packaged fixed initializer for quota-contained derived `/etc`
+  state. Selected protected site views, read-only root, bounded tmpfs and eight
+  explicit server capabilities preserve the existing FTP entrypoint contract.
+  A 54-check disposable probe covers actual FTPS/PHP interoperability, scoped
+  views, isolated restart and read-only state verification; public TLS is untested.
+- Added schema 6 with immutable `isolated-v1`/`isolated-v2` profiles, preserving
+  existing v1 reservations and layouts. New inactive CLI preparations use v2:
+  root-owned web/site entries permit customer content writes while preventing
+  site-root replacement. Recovery verifies site entries without repair. A
+  27-check installed preparation/recovery probe starts no application services;
+  a separate 27-check disposable probe verifies actual v2 HTTP/PHP/SQL writes
+  and bounded isolation using installed prepared bundles.
+  Lifecycle/backup/admission/public acceptance remain open.
+- Added explicit inactive `hosting runtime-recover` for verified existing customer
+  storage after loop renumbering. Only unreferenced, exactly owned volume metadata
+  can be rebound; existing identity, bundle, secrets and ready layout are required.
+  Automatic boot, application recovery and customer backup/restore remain pending.
+- Added inactive customer FTP resource/site bindings in the existing FTP database,
+  with private-command guards and shared authentication rendering. Private FTPS
+  regression passes; customer FTP service activation and public ingress remain pending.
+- Added installed root-only inactive `hosting runtime-prepare`: explicit image/
+  engine checks, collision preflight, protected atomic config/secrets and verified
+  customer layout. No app containers start. Ordinary restore refuses prepared
+  customer trees until dedicated recovery exists; private backup is unchanged.
+- Added an internal pure renderer for isolated Apache/PHP/Unix-socket SQL
+  configuration. A disposable two-customer probe checks role-scoped mounts,
+  identities, `.htaccess` and bounded network separation using existing immutable
+  fixture images; no installed caller or activation path was added.
+- Added internal verified filesystem layout initialization with durable identity/
+  ready markers and validation-only retries. Disposable root evidence checks
+  actual ownership/modes and refused identity rebinding; no CLI/helper dispatch
+  or customer activation was added.
+- Added schema-5 immutable paired runtime UID/GID reservations to the hosting
+  core. Trusted callers supply bounded ranges and collision observations; this
+  internal API creates no accounts, changes no ownership and activates no service.
+- Added schema-4 immutable customer storage reservations and packaged the internal
+  ext4 adapter for bounded image preparation and verified loop attach/detach.
+  CLI reservations create no images or services; disposable kernel evidence
+  covers preparation retry/recovery and busy detach. Runtime provisioning,
+  automatic startup and production acceptance remain pending.
+- Added a default-off Compose storage helper and root-only `hosting storage-prepare`
+  for reserved images on an explicitly pinned engine. The installed disposable
+  probe verifies preparation and byte-identical retry; customer activation and
+  automatic storage startup remain unavailable.
+- Added an optional shared Docker engine identity pin for controlled runtime
+  operations. CLI/control/FTP/backup/restore/warmup refuse mismatched engines;
+  restore preserves an explicit destination pin. Legacy single mode remains
+  compatible, and inactive logical customer definitions stay usable offline.
+- Added a disposable Docker Desktop local block-volume probe covering byte/inode
+  exhaustion, independent customer writes, changed loop-device mappings and clean
+  release without Desktop-private export paths. This is not installed provisioning
+  or customer production acceptance.
+- Unified private VHost create/edit/alias/settings/delete transactions behind a
+  fixed admin control operation. Shared hostname inventory and a cross-process
+  lock protect revision checks, backups, publication, rollback and controlled
+  Apache activation. The installer packages the same core for CLI, UI and control.
+  Customer domain reservations now share this boundary; backend bindings remain pending.
+- Added opt-in exact customer hostname reservations and revisioned update/release
+  commands in the existing hosting core. Private aliases and wildcard conflicts
+  share the same namespace lock and policy. Enabled domain management fails closed
+  when its registry is missing or invalid. Schema 2 upgrades explicitly to 3 while
+  retaining credentials/sessions; installation does not migrate or enable customers.
+- Backups are built and verified in a private working directory, then published
+  atomically without replacing an existing timestamp path. Full destinations no
+  longer leave a partial archive in the public backup list or truncate a prior
+  backup; format v2 and restore behavior are unchanged.
+- Added disposable database, backup/restore and log-pressure probes. The pinned
+  MariaDB 10.11.16 exits on disk exhaustion; tested containment/recovery does not
+  establish graceful quota handling or customer production readiness.
+- Added an isolated systemd/Compose lifecycle probe: mount identity checks,
+  single-service recovery, rejected unbounded fallbacks and a fresh bind-view
+  path to avoid stale Docker Desktop exports. This is not an installed host
+  adapter or automatic Windows/WSL boot acceptance.
+- Added an isolated Apache/FPM/MariaDB/FTPS integration probe with customer-local
+  Unix sockets, restricted SQL users, Windows-host transfers and individually
+  qualified TCP isolation controls. Fixed test relays remain experimental;
+  customer provisioning and public endpoint acceptance are not implemented.
+- The isolated FTPS fixture now uses a read-only root filesystem and finite
+  system-state mounts. Real disk-full and scoped restart tests preserve the
+  existing FTP entrypoint and validate transfers in the other customer scope.
+- Added an inactive, opt-in customer ownership core with atomic SQLite schema
+  initialization, revision checks and scoped, revocable session authorization.
+  Local `hosting` commands prepare suspended definitions only. Installation
+  preserves existing registry data and enables no customer login or backend.
+- Added core password authentication, expiring single-use setup/reset, durable
+  login throttling and session revocation on password changes. Schema 1 upgrades
+  only through explicit `hosting migrate`; installation preserves it unchanged.
+  Credential methods remain internal until a protected customer adapter exists.
+
 ## v2.9.6 — Private-use stabilization
 
 - Fresh-install ownership follows the invoking WSL user, including sudo installs;

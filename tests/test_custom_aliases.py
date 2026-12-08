@@ -77,24 +77,22 @@ class AliasRouteTests(unittest.TestCase):
         self.assertIn('name="csrf_token"',body)
         self.assertEqual(self.p.read_text(),CONFIG)
 
-    def test_apply_and_rollback(self):
+    def test_apply_uses_control_transaction_and_does_not_write_locally(self):
         with patch.object(ui,'certificate_inventory',return_value=CERTS),\
-             patch.object(ui,'ensure_vhost_control_plane_metadata'),\
-             patch.object(ui,'apache_test_and_reload',return_value={'ok':True}) as reload,\
-             patch.object(ui,'audit_event'):
+             patch.object(ui,'vhost_apply_transaction') as apply:
             res=ui.site_aliases_apply('app.example.com',revision=self.rev,aliases='mobile.example.com',user='admin',_csrf=None)
         self.assertEqual(res.status_code,303)
-        changed=self.p.read_text()
-        self.assertEqual(changed,CONFIG.replace('www.example.com','mobile.example.com'))
-        self.assertEqual(reload.call_count,1)
+        expected=self.p.read_bytes().decode('utf-8').replace('www.example.com','mobile.example.com')
+        apply.assert_called_once_with('app.example.com.conf',self.rev,expected,'admin','site_aliases_apply')
+        self.assertEqual(self.p.read_text(),CONFIG)
+
+    def test_apply_failure_renders_error_without_local_write(self):
         with patch.object(ui,'certificate_inventory',return_value=CERTS),\
-             patch.object(ui,'ensure_vhost_control_plane_metadata'),\
-             patch.object(ui,'apache_test_and_reload',side_effect=[{'ok':False},{'ok':True}]) as reload,\
-             patch.object(ui,'audit_event'):
+             patch.object(ui,'vhost_apply_transaction',side_effect=HTTPException(status_code=400,detail='apply failed')):
             res=ui.site_aliases_apply('app.example.com',revision=hashlib.sha256(self.p.read_bytes()).hexdigest(),aliases='new.example.com',user='admin',_csrf=None)
         self.assertEqual(res.status_code,400)
-        self.assertEqual(self.p.read_text(),changed)
-        self.assertEqual(reload.call_count,2)
+        self.assertIn('apply failed',res.body.decode())
+        self.assertEqual(self.p.read_text(),CONFIG)
 
     def test_conflict_does_not_write_and_revision_guard(self):
         with patch.object(ui,'certificate_inventory',return_value=CERTS):

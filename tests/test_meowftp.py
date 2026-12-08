@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import os
 import pathlib
 import tempfile
@@ -15,6 +16,102 @@ SPEC.loader.exec_module(meowftp)
 
 
 class MeowFtpTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "FTP homes use POSIX ownership and modes")
+    def test_nested_home_creation_and_reuse_preserve_webroot_permissions(self):
+        uid, gid = os.getuid() or 1001, os.getgid() or 1001
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(meowftp, "HTDOCS", tmp), \
+                mock.patch.object(meowftp, "host_uid_gid", return_value=(uid, gid)):
+            site = pathlib.Path(tmp) / "site"
+            site.mkdir()
+            site.chmod(0o2750)
+            before = site.stat()
+            meowftp.ensure_home_dir("site/incoming/files")
+            for created in (site / "incoming", site / "incoming/files"):
+                st = created.stat()
+                self.assertEqual((st.st_uid, st.st_gid, st.st_mode & 0o7777), (uid, gid, 0o2775))
+            with mock.patch.object(meowftp, "host_uid_gid", return_value=(before.st_uid + 1, gid)), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as warning:
+                meowftp.ensure_home_dir("site")
+                self.assertIn("tools/permissions_hardening.sh", warning.getvalue())
+            st = site.stat()
+            self.assertEqual((st.st_uid, st.st_gid, st.st_mode), (before.st_uid, before.st_gid, before.st_mode))
+
+    def test_cli_engine_policy_failure_prevents_database_and_home_mutation(self):
+        for message in ("engine mismatch", "engine unavailable"):
+            with self.subTest(message=message), tempfile.TemporaryDirectory(prefix="meowftp-engine-cli-") as td:
+                root = pathlib.Path(td)
+                db_path = root / "ftp" / "users.sqlite"
+                htdocs = root / "htdocs"
+                env = root / ".env"
+                old = (meowftp.BASE, meowftp.DB_PATH, meowftp.HTDOCS, meowftp.ENV_PATH)
+                meowftp.BASE = str(root)
+                meowftp.DB_PATH = str(db_path)
+                meowftp.HTDOCS = str(htdocs)
+                meowftp.ENV_PATH = str(env)
+                with mock.patch.object(meowftp, "assert_engine", side_effect=meowftp.EnginePolicyError(message)), \
+                     mock.patch.object(sys, "argv", ["meowftp.py", "add", "alice", "tenant/site"]):
+                    try:
+                        with self.assertRaises(SystemExit) as exc:
+                            meowftp.main()
+                        self.assertIn("policy validation failed", str(exc.exception))
+                        self.assertNotIn(message, str(exc.exception))
+                        self.assertFalse(db_path.exists())
+                        self.assertFalse((htdocs / "tenant" / "site").exists())
+                        self.assertFalse((root / "docker-compose.override.yml").exists())
+                    finally:
+                        meowftp.BASE, meowftp.DB_PATH, meowftp.HTDOCS, meowftp.ENV_PATH = old
+
+    def test_list_engine_policy_failure_prevents_implicit_schema_migration(self):
+        with tempfile.TemporaryDirectory(prefix="meowftp-engine-list-") as td:
+            root = pathlib.Path(td)
+            db_path = root / "ftp" / "users.sqlite"
+            old = (meowftp.BASE, meowftp.DB_PATH)
+            meowftp.BASE, meowftp.DB_PATH = str(root), str(db_path)
+            try:
+                with mock.patch.object(meowftp, "assert_engine", side_effect=meowftp.EnginePolicyError("unavailable")), \
+                     mock.patch.object(sys, "argv", ["meowftp.py", "list", "--json"]):
+                    with self.assertRaises(SystemExit):
+                        meowftp.main()
+                self.assertFalse(db_path.exists())
+            finally:
+                meowftp.BASE, meowftp.DB_PATH = old
+
+    def test_apply_engine_policy_failure_precedes_ftp_side_effects(self):
+        with tempfile.TemporaryDirectory(prefix="meowftp-engine-apply-") as td:
+            root = pathlib.Path(td)
+            db_path = root / "ftp" / "users.sqlite"
+            override = root / "docker-compose.override.yml"
+            old = (meowftp.BASE, meowftp.DB_PATH, meowftp.COMPOSE_OVERRIDE_PATH)
+            meowftp.BASE, meowftp.DB_PATH = str(root), str(db_path)
+            meowftp.COMPOSE_OVERRIDE_PATH = str(override)
+            try:
+                with mock.patch.object(meowftp.os, "geteuid", return_value=0, create=True), \
+                     mock.patch.object(meowftp, "assert_engine", side_effect=meowftp.EnginePolicyError("secret engine detail")), \
+                     mock.patch.object(meowftp, "_user_records") as records, \
+                     mock.patch.object(meowftp, "write_compose_override") as write_override, \
+                     mock.patch.object(meowftp, "compose") as compose:
+                    with self.assertRaises(SystemExit) as exc:
+                        meowftp.apply()
+                self.assertNotIn("secret engine detail", str(exc.exception))
+                records.assert_not_called()
+                write_override.assert_not_called()
+                compose.assert_not_called()
+                self.assertFalse(db_path.exists())
+                self.assertFalse(override.exists())
+            finally:
+                meowftp.BASE, meowftp.DB_PATH, meowftp.COMPOSE_OVERRIDE_PATH = old
+
+    def test_unpinned_legacy_single_project_keeps_ftp_engine_compatibility(self):
+        with tempfile.TemporaryDirectory(prefix="meowftp-engine-legacy-") as td:
+            old = meowftp.BASE
+            try:
+                meowftp.BASE = td
+                pathlib.Path(td, ".env").write_text("MEOWHOME_HOSTING_MODE=single\n", encoding="utf-8")
+                # Missing pin in default single mode is intentionally offline-safe.
+                meowftp.assert_runtime_engine()
+            finally:
+                meowftp.BASE = old
+
     def symlink_dir(self, link: pathlib.Path, target: pathlib.Path) -> None:
         try:
             link.symlink_to(target, target_is_directory=True)
@@ -139,7 +236,8 @@ class MeowFtpTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="meowftp-env-duplicate-") as td:
             env = pathlib.Path(td) / ".env"
             env.write_text(
-                "PUID=1000\nPGID=1000\nFTP_HOST_UID=1000\nFTP_HOST_GID=1000\nPUID=1001\nPGID=1001\n",
+                "PUID=1000\nPGID=1000\nFTP_HOST_UID=1000\nFTP_HOST_GID=1000\n"
+                "PUID='1001' # operator\nPGID=1001 # project group\n",
                 encoding="utf-8",
             )
             old = meowftp.ENV_PATH

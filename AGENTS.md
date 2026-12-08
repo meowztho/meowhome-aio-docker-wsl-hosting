@@ -2,6 +2,11 @@
 
 Start with `ARCHITECTURE.md`, `VERSION`, `CHANGELOG.md`, and the current diff. Preserve the core runtime contract and existing user data.
 
+`v2.9.6-private-stable` is frozen at `768b6fe76e01d0bbfbf2b983c022c4427776c492`.
+Never repoint that tag or replace its published/local release artifacts. Work on
+a separate development branch; future product changes need a new version.
+See `docs/releases/v2.9.6-private-stable.md` and `docs/MULTITENANCY.md`.
+
 Before changing behavior, identify the source of truth. Prefer fixing or extending that owner rather than adding another implementation. In particular, `.env` owns configuration, Compose owns service lifecycle, `ftp/users.sqlite` owns FTP identities, and backup/restore owns persistence transfer.
 
 Use the smallest reversible change. Never make restore more destructive, never replace user `.env` values during installation, never recursively change webroot ownership from inside a container, and never require `777` permissions.

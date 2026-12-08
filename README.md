@@ -2,7 +2,106 @@
 
 **All-in-One Docker-based Web Hosting Stack with FTP, SSL, DNS, backups, and a local control plane**
 
-Current release: **2.9.6**
+Stable release: **2.9.6**. This checkout: **2.9.7-dev.1** (unreleased).
+
+Frozen private release: [artifacts and verification](docs/releases/v2.9.6-private-stable.md).
+
+## 🚀 Quick Start
+
+Extract the complete local source archive into your Linux filesystem. From the
+directory containing `init-meowhome.sh`, run as your normal Linux or WSL user:
+
+```bash
+bash init-meowhome.sh --start "$HOME/meowhome"
+```
+
+The command installs into `~/meowhome`, builds the services and starts them
+using the selected Docker engine. Open the dashboard address printed by the
+installer. On a fresh installation it is **http://127.0.0.1:9090**.
+Read `MEOWHOME_UI_USER` and `MEOWHOME_UI_PASS` from the private
+`~/meowhome/.env`. Local sites work without a public domain or Cloudflare token.
+
+1. In **Websites & Domains**, create a website and select PHP if needed.
+   Use its file manager or place files in `~/meowhome/htdocs/<hostname>`.
+2. In **FTP-Benutzer**, give a login access to its websites. PHP and FTP use
+   the Linux owner and group configured at install time. If an upload fails,
+   open **Health Check → FTP-Zugriffsprüfung** to see a webroot's owner, mode
+   and missing directory permissions.
+3. For public TLS, open **SSL/TLS → Automatische Zertifikate mit Cloudflare**.
+   Enter the DNS zones you control, the ACME contact address and your Cloudflare
+   API token. Enable the DNS updater if MeowHome should also manage the records
+   configured for these zones. The page shows certificates as they become available.
+4. For optional customer administration on Docker Desktop, enable **Mehrkundenmodus**
+   in the dashboard. Open **Kunden und Domains verwalten** to create customers
+   and reserve their hostnames. A reservation is visible to the administrator
+   immediately. Serving the customer's site requires its isolated runtime.
+   The public customer portal is still in development.
+
+Use `bash init-meowhome.sh "$HOME/meowhome"` for installation or update without
+starting services. Later, start with `~/meowhome/tools/meowhome.py up --build`.
+Existing installations retain their settings and credentials.
+
+When native WSL Docker and Docker Desktop coexist, select the engine running
+MeowHome before installation and CLI use. `MEOWHOME_DOCKER_SOCKET` is the
+matching host socket for the private control service (default
+`/var/run/docker.sock`). After changing it, recreate the control service with
+`docker compose up -d --no-deps control` from the installed project directory.
+
+## Customer hosting in this development version
+
+The [multi-customer development version](docs/MULTITENANCY.md) starts in single
+mode. After private setup, an administrator can confirm the displayed Docker
+Desktop engine in the dashboard to enable local customer management, and select
+a future portal VHost. Customer services still require an explicit operator
+start. New preparations use schema 8 and protected
+`isolated-v2` site roots; existing v1 layouts remain unchanged. An internal FTP
+projection and offline auth refresh were verified in a disposable FTPS probe.
+The installed CLI can opt into inactive FTP preparation and recoverable bundle
+updates with preserved SQL credentials and checked certificates. Suspended
+customers receive no FTP logins or site mounts. Operators can assign a separate
+FTPS control port and passive range to each suspended customer. The installed
+commands and revision rules are in the [FTPS port guide](docs/MULTITENANCY.md#ftps-ports-pro-kunde).
+Managed FTPS activation and
+credential reconciliation, automatic boot, customer backup/restore, host-wide
+capacity verification, public ingress and public TLS acceptance remain pending.
+Use `hosting capacity --json` to inspect this project's disk reservations,
+occupied runtime slots and configured limits.
+
+Managed suspension now records the access revocation before attempting Docker
+shutdown. `hosting runtime-stop` supports explicit retry IDs; `hosting suspend`
+uses the same path for customers with reserved storage. `hosting runtime-state`
+shows the durable operation state without contacting Docker. A failed physical
+stop remains visible and does not claim that existing processes have terminated.
+For a prepared web-only customer, `hosting runtime-check-web CUSTOMER_ID --revision N --json`
+checks the prepared bundle, registered disk image and idle Docker scope.
+Run the installed commands as root under WSL for a prepared web-only customer
+in multi mode. On a project that also prepares FTPS, use `--web-only` with
+`runtime-prepare` or `runtime-update` for customers who need only a website.
+
+```bash
+./tools/meowhome.py hosting runtime-start-web CUSTOMER_ID --revision REVISION --request-id REQUEST_ID --json
+./tools/meowhome.py hosting runtime-health-web CUSTOMER_ID --json
+```
+
+Start verifies the isolated Apache, PHP-FPM and MariaDB services before marking
+the customer active. An exact retry of a current completed request returns its
+receipt without restarting services. Use `runtime-health-web` for a fresh
+read-only readiness check. After operator suspension, use `runtime-state` to
+check for a pending stop and repeat it with its original arguments if needed.
+Once shutdown is complete and preflight passes, issue a new start with the
+current suspended revision and a new request ID. The first installed web-only start and exact retry passed
+under WSL and Docker Desktop on 2026-11-19.
+[Installed start evidence](docs/verification-records.md#managed-web-start-2026-11-19)
+
+The installed CLI and fixed admin-only control routes support inactive runtime
+preparation, recovery, configuration inspection and
+suspended-v2 web/PHP/DB and optional FTP bundle replacement. Replacement preserves SQL credentials
+and blocks customer references, with an exception for the verified control
+adapter's exact project bind. See the
+[Docker Desktop / WSL control evidence](docs/verification-records.md#control-runtime-2026-11-10),
+[bounded preparation evidence](docs/verification-records.md#sites-v2-2026-11-10), and
+[disposable FTP bundle evidence](docs/verification-records.md#ftp-bundle-2026-11-11), and
+[installed FTP evidence](docs/verification-records.md#ftp-installed-2026-11-11).
 
 MeowHome is a lightweight multi-domain hosting stack for Linux/WSL2. Apache, PHP, MariaDB, FTPS, Let's Encrypt, DNS automation, and the Web UI run in Docker, while persistent website and service data stays directly in the project directory as WSL/Linux bind-mounted files rather than Docker named volumes.
 
@@ -141,6 +240,13 @@ Restoring a backup is done via a dedicated shell script to avoid accidental data
 
 ---
 ## Backup & Restore
+
+Private backup and restore cover the shared installation. They refuse a project
+that already has a customer registry, isolated storage or runtime configuration.
+A private archive would omit customer volumes, and restoring an old registry
+could undo a session revocation. Dedicated customer backup and restore are not
+yet available. Leave the registry and customer directories in place.
+
 ### Create a Backup (via UI or CLI)
 
 - **Via Web UI:**
@@ -161,6 +267,16 @@ sudo ./tools/backup/backup.sh --with-htdocs
 ```
 
 The installed tool derives the project root from its own location, so using `sudo` does not redirect backups to `/root/meowhome`. On older releases, set `MEOWHOME_PROJECT_DIR="$PWD"` explicitly when invoking a newer backup helper before the upgrade.
+
+In 2.9.7-dev.1 a new backup directory has mode `0700` and each published archive
+has mode `0600`. A root-run backup uses the project's configured `PUID` and
+`PGID` for the archive and any backup directory it creates.
+FTP account changes committed by the time SQLite takes its snapshot are
+included. A restore stages the FTP database before stopping services and
+writes the recovered accounts through SQLite. If a rollback-journal reader
+blocks the restore, close that connection and retry. A damaged destination
+can be replaced when it has no open handles or pending journals.
+
 - **Restore a Backup (CLI only)**
 ```bash
 cd /path/to/meowhome
@@ -190,146 +306,7 @@ This will:
 
 ### Optional
 - **WSL2** (Windows users can run MeowHome in WSL2)
----
----
 
-## 🚀 Quick Start
-
-### 1. Installation
-
-```bash
-# Clone the complete repository (the installer needs its assets)
-git clone https://github.com/meowztho/meowhome-aio-docker-wsl-hosting.git
-cd meowhome-aio-docker-wsl-hosting
-
-# Run init script
-chmod +x init-meowhome.sh
-./init-meowhome.sh ~/meowhome
-```
-
-### 2. Configuration
-
-Fresh installations generate separate UI and database passwords, keep FTP on
-localhost, and leave Certbot/DNS automation disabled until real domains are
-configured. Existing installations retain their configuration and credentials.
-Run the installer as your normal WSL user, or through `sudo` from that user.
-Install into the Linux filesystem (for example `~/meowhome`), where Unix ownership
-and modes are available.
-
-When native WSL Docker and Docker Desktop coexist, explicitly select the engine
-running MeowHome for all CLI commands. `MEOWHOME_DOCKER_SOCKET` sets that engine's
-host socket for the private control service; its default is `/var/run/docker.sock`.
-It does not change the global Docker context. A socket change requires recreating
-only the control service with `docker compose up -d --no-deps control`.
-
-### You can configure MeowHome either manually via .env or via the Web UI.
-
-### Option A: Manual .env configuration (CLI)
-
-
-```bash
-cd ~/meowhome
-nano .env
-```
-
-**Minimal configuration:**
-
-```bash
-# Your domains (comma-separated)
-DOMAINS=example.com,example.net
-
-# Let's Encrypt email
-LE_EMAIL=admin@example.com
-
-# Optional: only needed when certbot reports
-# "Please choose an account" in non-interactive mode
-LE_ACCOUNT=
-
-# Cloudflare API token
-CLOUDFLARE_API_TOKEN=your_cloudflare_token_here
-
-# Enable certbot, but use HTTP-01 instead of DNS-01
-CERTBOT_ENABLED=true
-ACME_CHALLENGE=http
-
-# DNS updater off (no Cloudflare needed)
-DNS_UPDATER_ENABLED=false
-
-# FTP: public IP or domain
-FTP_PUBLIC_HOST=ftp.example.com
-
-# Keep the independently generated database passwords from installation.
-# Changing .env alone does not change credentials in an initialized database.
-```
-
-### 3. Start the system
-
-```bash
-# Build and start containers
-docker compose up -d --build
-
-# Follow logs
-docker compose logs -f
-```
-
-### 4. Create FTP users
-
-```bash
-# User for a specific domain
-./tools/ftp/meowftp.py add webmaster example.com
-
-# Restrict the same user to a selected multi-domain view
-./tools/ftp/meowftp.py assign webmaster example.com example.net
-
-# Explicit full access to every domain
-./tools/ftp/meowftp.py add admin "" --allow-all
-
-# Apply generated auth/view state (requires sudo!)
-sudo ./tools/ftp/meowftp.py apply
-```
-
-### 5. Check certificates
-
-```bash
-# View certbot logs
-docker logs -f meowhome_certbot
-
-# If certificates were created successfully:
-ls -la letsencrypt/live/
-
-```
-### Option B: Web UI
-
-After the initial setup, you can build and start the system immediately and complete the configuration using the Web UI.
-
-```bash
-cd ~/meowhome
-docker compose up -d --build
-```
-Then open the Web UI in your browser:
-```bash
-http://127.0.0.1:9090
-```
-Initial login:
-```text
-Username: admin
-Password: <random value printed once by init-meowhome.sh>
-```
-
-Fresh installations generate this password automatically. Upgrades preserve the existing `MEOWHOME_UI_PASS`; MeowHome never silently changes an existing administrator credential.
-
-The guided setup flow allows you to:
-- **Configure the full .env file via the browser**
-- **Enable or disable Certbot and DNS updater**
-- **Configure domains, published ports, email, FTP/FTPS, DNS/ACME, and database credentials**
-- **Manage FTP domain assignments, VHosts, backups, services and logs from the same control plane**
-
-This approach is ideal if you:
-- **Prefer a graphical setup**
-- **Are running MeowHome for the first time**
-- **Want to avoid editing .env manually**
-
----
 
 ## 🏗️ Architecture
 
@@ -418,7 +395,7 @@ See `ARCHITECTURE.md` for ownership, persistence, extension, and restore rules.
 # ============================================================
 # Windows/LAN Integration
 # ============================================================
-WIN_HOST_IP=192.168.178.59  # For reverse proxy to Windows apps
+WIN_HOST_IP=192.0.2.10  # Example only. Set this to your Windows host's address.
 
 # ============================================================
 # Domains & DNS
@@ -570,8 +547,8 @@ Create VHost files in `apache/vhosts/`:
 
     ProxyRequests Off
     ProxyPreserveHost On
-    ProxyPass "/" "http://192.168.178.59:8096/"
-    ProxyPassReverse "/" "http://192.168.178.59:8096/"
+    ProxyPass "/" "http://192.0.2.10:8096/"
+    ProxyPassReverse "/" "http://192.0.2.10:8096/"
 </VirtualHost>
 ```
 
@@ -825,6 +802,13 @@ docker exec meowhome_ftp sh -lc 'id ftp; ls -ldn /var/www /var/www/example.com'
 ```
 
 On the WSL host, files normally appear owned by the configured numeric `PUID:PGID` (for example your regular Linux user), even though the matching account inside the FTP container is named `ftp`.
+
+On a fresh install the private webroot and example site have mode `2775`.
+PHP, FTP and the WSL operator can write through the configured identity, and
+Apache workers can traverse the webroot. The explicit repair reads the configured
+IDs from the project's `.env`. It preserves executable bits on documents and
+skips symlinks, multiply linked files and nested mounts. It only processes
+the private `htdocs` tree, including when multi mode is enabled.
 
 ### DNS updater not working
 
@@ -1096,6 +1080,11 @@ sudo ./tools/ftp/meowftp.py apply
 
 ## 🕹️ USEFUL COMMANDS
 
+Development 2.9.7-dev.1 also ships an optional, inactive customer registry through
+`./tools/meowhome.py hosting`. It requires explicit initialization on a Linux/WSL
+filesystem and creates suspended definitions only. It does not activate customer
+hosting or provide customer login. See the [B1 scope and commands](docs/MULTITENANCY.md#b1-grundlage-vom-07112026).
+
 ```bash
 📊 Check status:  
 docker compose ps  
@@ -1168,7 +1157,7 @@ docker compose up --build
 
 The authoritative release history is maintained in [`CHANGELOG.md`](CHANGELOG.md).
 
-Current release: **2.9.6** — private-use stabilization of installation, FTP identity mapping, file operations and recovery. See CHANGELOG.md for changes and ARCHITECTURE.md for the current trust boundary.
+Stable release: **2.9.6** — private-use stabilization of installation, FTP identity mapping, file operations and recovery. Development checkout: **2.9.7-dev.1** (unreleased). See CHANGELOG.md for changes and ARCHITECTURE.md for the current trust boundary.
 
 ---
 
@@ -1263,7 +1252,7 @@ MIT License – see the [LICENSE](LICENSE) file
 If MeowHome saves you time or helps you run your servers, please consider supporting development:
 
 - [**GitHub Sponsors**](https://github.com/sponsors/meowztho)
-- [**Paypal**](paypal.me/farrnbacher)
+- [**PayPal**](https://paypal.me/farrnbacher)
 
 ⭐ **Star this repo if it helped you!** ⭐
 

@@ -1,7 +1,10 @@
 import importlib.util
+import json
 import pathlib
+import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("meowhome_control", ROOT / "meowhome-control/server.py")
@@ -12,6 +15,26 @@ SPEC.loader.exec_module(control)
 
 
 class ControlAdapterTests(unittest.TestCase):
+    def test_inventory_accepts_json_array_and_requires_compose_scope(self):
+        private_ftp = {"Service": "ftp", "Project": "local", "State": "running", "Name": "custom-name",
+                       "Labels": {"com.docker.compose.oneoff": "False"}, "Health": "healthy"}
+        inventory = json.dumps([
+            private_ftp,
+            dict(private_ftp, Project="foreign"),
+            dict(private_ftp, Service="orphan"),
+            dict(private_ftp, Labels={"com.docker.compose.oneoff": "True"}),
+            dict(private_ftp, Labels={}),
+        ])
+        row, = control.container_inventory(inventory, "local")
+        self.assertEqual(row["name"], "meowhome_ftp")
+        self.assertEqual(row["health"], "healthy")
+
+    def test_compose_refuses_to_guess_project(self):
+        with patch.dict(control.os.environ, {"COMPOSE_PROJECT_NAME": ""}), patch.object(control, "run") as run:
+            with self.assertRaisesRegex(ValueError, "COMPOSE_PROJECT_NAME"):
+                control.compose(["stop", "web"])
+            run.assert_not_called()
+
     def test_ftp_adapter_rejects_unknown_commands(self):
         with self.assertRaises(ValueError):
             control.validate_ftp_args(["shell", "id"], None)
@@ -30,6 +53,44 @@ class ControlAdapterTests(unittest.TestCase):
             control.validate_database_user("user'@'%'", "A" * 20)
         with self.assertRaises(ValueError):
             control.validate_database_user("app_user", "unsafe'password")
+        with self.assertRaises(ValueError):
+            control.validate_database_user("app_user", "")
+
+    def test_account_creation_does_not_expose_sql_credentials_or_client_diagnostics(self):
+        password = "local-test-password-for-database"
+        with patch.dict(control.os.environ, {"COMPOSE_PROJECT_NAME": "fixture"}), \
+                patch.object(control, "mariadb_model", return_value={"environment": {"MYSQL_ROOT_PASSWORD": "test-root"}}), patch.object(
+            control, "run", side_effect=[subprocess.CompletedProcess([], 0, "my_app\n", ""),
+                                         subprocess.CompletedProcess([], 1, password, password)]
+        ) as run:
+            result = control.create_database_user(dict(database="my_app", user="app_user", password=password))
+        self.assertFalse(result["ok"])
+        self.assertNotIn(password, json.dumps(result))
+        call = run.call_args_list[1]
+        self.assertNotIn(password, " ".join(call.args[0]))
+        self.assertIn(password, call.kwargs["input_text"])
+        self.assertIn(r"GRANT ALL PRIVILEGES ON `my\_app`.*", call.kwargs["input_text"])
+
+    def test_first_database_configuration_requires_empty_managed_data_and_no_container(self):
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="meow-home-$") as directory:
+            project = pathlib.Path(directory)
+            data = project / "db"
+            data.mkdir()
+            (project / ".env").write_text(f"MEOWHOME_HOST_PROJECT_DIR='{project}'\n")
+            empty = subprocess.CompletedProcess([], 0, "", "")
+            model = {"services": {"mariadb": {"volumes": [
+                {"type": "bind", "source": str(data).replace("$", "$$"), "target": "/var/lib/mysql"}]}}}
+            change = {"DB_ROOT_PASSWORD": "new-setup-password"}
+            with patch.object(control, "PROJECT_DIR", project), patch.object(control, "compose") as compose:
+                compose.side_effect = [subprocess.CompletedProcess([], 0, json.dumps(model), ""), empty]
+                self.assertTrue(control.confirm_database_settings(change))
+                model["services"]["mariadb"]["volumes"][0]["source"] = "/another/db"
+                compose.side_effect = [subprocess.CompletedProcess([], 0, json.dumps(model), ""), empty]
+                self.assertFalse(control.confirm_database_settings(change))
+                (data / "existing").touch()
+                compose.side_effect = [subprocess.CompletedProcess([], 0, json.dumps(model), ""), empty]
+                self.assertFalse(control.confirm_database_settings(change))
 
     def test_site_path_rejects_traversal_and_symlink_escape(self):
         import os

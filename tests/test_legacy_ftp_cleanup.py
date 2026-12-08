@@ -1,17 +1,11 @@
-import importlib.util
 import os
 from pathlib import Path
 import sqlite3
 import stat
-import sys
 import tempfile
 import unittest
 
-ROOT=Path(__file__).resolve().parents[1]
-spec=importlib.util.spec_from_file_location('core295', ROOT/'assets/tools/meowhome.py')
-core=importlib.util.module_from_spec(spec)
-sys.modules[spec.name]=core
-spec.loader.exec_module(core)
+from assets.tools import meowhome as core
 
 class LegacyFtpCleanupTests(unittest.TestCase):
     def setUp(self):
@@ -55,6 +49,14 @@ class LegacyFtpCleanupTests(unittest.TestCase):
         with self.assertRaises(ValueError):core.cleanup_legacy_ftp_env(self.root,apply=True)
         self.env.write_text('PUID=1001\nPUID=1000\nPGID=1001\nFTP_ENABLED=on\n')
         with self.assertRaises(ValueError):core.cleanup_legacy_ftp_env(self.root,apply=True)
+
+    def test_cleanup_preserves_legacy_names_inside_multiline_values(self):
+        notes = b'MEMO="earlier settings\r\nFTP_HOST_UID=1234\r\nPUID=0\r\nend"\r\n'
+        desired = b"\xef\xbb\xbfPUID='1001' # owner\r\nPGID=1001\r\n" + notes
+        self.env.write_bytes(desired + b"FTP_HOST_UID=1001\r\n")
+        self.assertEqual(core.cleanup_legacy_ftp_env(self.root, apply=True)["keys"], ["FTP_HOST_UID"])
+        self.assertEqual(self.env.read_bytes(), desired)
+        self.assertEqual(core.access_review(self.root)["legacy_env_keys"], [])
 
     def test_rejects_insecure_env_or_symlink(self):
         self.env.chmod(0o644)

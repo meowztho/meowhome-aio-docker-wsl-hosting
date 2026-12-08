@@ -3,8 +3,8 @@
 Run from the WSL project checkout with:
     MEOWHOME_DOCKER_TESTS=1 python3 -m unittest tests.test_ftp_integration -v
 
-The test uses the already-built meowhome-ftp image, a source-mounted read-only
-entrypoint, fresh temporary roots/auth/certificate, and a private Docker network
+The test uses the entrypoint packaged in the selected FTP image, fresh
+temporary roots/auth/certificate, and a private Docker network
 namespace (network=none by default; optionally a test-created --internal network
 with MEOWHOME_FTP_TEST_NETWORK=internal). It never joins or changes Compose.
 """
@@ -32,25 +32,25 @@ def _run(args: list[str], *, input_text: str | None = None, timeout: int = 30) -
     return subprocess.run(args, input=input_text, text=True, capture_output=True, timeout=timeout)
 
 
+@unittest.skipUnless(os.environ.get("MEOWHOME_DOCKER_TESTS") == "1",
+                     "full profile: set MEOWHOME_DOCKER_TESTS=1 to run disposable Docker FTP integration")
 class FtpIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        if os.environ.get("MEOWHOME_DOCKER_TESTS") != "1":
-            raise unittest.SkipTest("set MEOWHOME_DOCKER_TESTS=1 to run disposable Docker FTP integration")
         if os.name != "posix":
-            raise unittest.SkipTest("run this test in WSL/Linux so temporary bind mounts have real Unix permissions")
+            raise RuntimeError("run this test in WSL/Linux so temporary bind mounts have real Unix permissions")
         docker = shutil.which("docker")
         if not docker:
-            raise unittest.SkipTest("Docker CLI is unavailable")
+            raise RuntimeError("Docker CLI is unavailable")
         cls.docker = docker
         info = _run([docker, "info", "--format", "{{.ServerVersion}}"], timeout=10)
         if info.returncode:
-            raise unittest.SkipTest("Docker daemon is unavailable")
+            raise RuntimeError("Docker daemon is unavailable")
         image = _run([docker, "image", "inspect", IMAGE], timeout=10)
         if image.returncode:
-            raise unittest.SkipTest(f"required local image {IMAGE!r} is absent; build it before opting in")
+            raise RuntimeError(f"required local image {IMAGE!r} is absent; build it before opting in")
 
-    def test_real_vsftpd_scope_ftps_writes_and_uid_collision(self) -> None:
+    def test_real_vsftpd_scope_and_ftps_writes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="meowhome-ftp-it-") as tmp:
             base = pathlib.Path(tmp)
             self.container = f"meowhome-ftp-it-{uuid.uuid4().hex[:12]}"
@@ -70,13 +70,12 @@ class FtpIntegrationTests(unittest.TestCase):
             self.server_log = base / "vsftpd.log"
             self.server_log.touch()
             (config / "users.d").mkdir(parents=True)
-            (config / "users.d" / "single").write_text("local_root=/var/www/alpha.example\n", encoding="ascii")
-            (config / "users.d" / "multi").write_text(
-                "local_root=/srv/meowftp/views/multi\n", encoding="ascii"
-            )
-            (config / "users.txt").write_text(
-                f"single\n{self._password_hash()}\nmulti\n{self._password_hash()}\n", encoding="ascii"
-            )
+            auth = self._canonical_tool().render_auth(
+                [{"username": name, "pass_hash": self._password_hash()} for name in ("single", "multi")],
+                {"single": "/var/www/alpha.example", "multi": "/srv/meowftp/views/multi"})
+            for name, contents in auth["users.d"].items():
+                (config / "users.d" / name).write_text(contents, encoding="ascii")
+            (config / "users.txt").write_text(auth["users.txt"], encoding="ascii")
             # The image's Berkeley DB utility produces the exact authentication
             # format consumed by the shipped PAM/vsftpd configuration.
             db = _run([
@@ -111,6 +110,9 @@ class FtpIntegrationTests(unittest.TestCase):
 
             uid, gid = (1001, 1001) if os.getuid() == 0 else (os.getuid(), os.getgid())
             if os.getuid() == 0:
+                os.chown(base, -1, gid)
+                base.chmod(0o710)
+                htdocs.chmod(0o755)
                 for domain in ("alpha.example", "beta.example", "gamma.example"):
                     os.chown(htdocs / domain, uid, gid)
             if self.network:
@@ -121,7 +123,6 @@ class FtpIntegrationTests(unittest.TestCase):
                 "--network", self.network or "none", "--env", f"PUID={uid}", "--env", f"PGID={gid}",
                 "--env", "FTP_TLS=YES", "--env", "FTP_PASV_MIN=21000", "--env", "FTP_PASV_MAX=21010",
                 "--env", "FTP_PUBLIC_HOST=127.0.0.1",
-                "-v", f"{ROOT / 'assets/ftp/entrypoint.sh'}:/entrypoint.sh:ro",
                 "-v", f"{htdocs}:/var/www",
                 "-v", f"{coordination}:/test-coord",
                 "-v", f"{self.server_log}:/var/log/vsftpd.log",
@@ -139,7 +140,8 @@ class FtpIntegrationTests(unittest.TestCase):
                 self._wait_ready()
                 client = subprocess.Popen(
                     [
-                        self.docker, "run", "--rm", "-i", "--network", f"container:{self.container}",
+                        self.docker, "run", "--rm", "-i", "--name", self.container + "-client",
+                        "--network", f"container:{self.container}",
                         "-v", f"{coordination}:/test-coord", "--entrypoint", "python3", IMAGE, "-",
                     ],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -157,6 +159,16 @@ class FtpIntegrationTests(unittest.TestCase):
                 self.assertEqual(uploaded.stat().st_gid, gid)
                 self.assertEqual(uploaded.stat().st_mode & 0o777, 0o664)
                 self.assertFalse((htdocs / "beta.example" / "integration-upload.txt").exists())
+                operator_file = uploaded.with_name("operator-file.txt")
+                identity = dict(user=uid, group=gid, extra_groups=[]) if os.geteuid() == 0 else {}
+                edit = subprocess.run(
+                    ["sh", "-ec", 'test "$(id -u)" -ne 0; umask 002; '
+                     'printf "edited by Linux" > "$1"; printf "created by Linux" > "$2"',
+                     "sh", str(uploaded), str(operator_file)],
+                    capture_output=True, text=True, timeout=10, **identity,
+                )
+                self.assertEqual(edit.returncode, 0, edit.stderr)
+                self.assertEqual((operator_file.stat().st_uid, operator_file.stat().st_gid), (uid, gid))
                 (coordination / "delete-now").touch()
 
                 multi_ready = coordination / "multi-upload-ready"
@@ -177,10 +189,13 @@ class FtpIntegrationTests(unittest.TestCase):
                 self.assertEqual(client.returncode, 0, "FTPS upload/delete failed: " + self._safe_logs(out + err))
                 self.assertFalse(uploaded.exists(), "FTP DELE left the uploaded file behind")
                 self.assertFalse(multi_uploaded.exists(), "FTP DELE left the multi-domain upload behind")
+                self.assertEqual(operator_file.read_bytes(), b"edited by FTP")
+                metadata = operator_file.stat()
+                self.assertEqual((metadata.st_uid, metadata.st_gid, metadata.st_mode & 0o777), (uid, gid, 0o664))
                 state = self._container_state()
                 self.assertEqual(state["Status"], "running", "vsftpd exited after sequential FTPS sessions")
             finally:
-                _run([self.docker, "rm", "-f", self.container], timeout=20)
+                _run([self.docker, "rm", "-f", self.container + "-client", self.container], timeout=20)
                 # The entrypoint deliberately makes generated auth state
                 # root-owned. Restore disposable temp ownership for cleanup.
                 _run([
@@ -191,15 +206,23 @@ class FtpIntegrationTests(unittest.TestCase):
                 if self.network:
                     _run([self.docker, "network", "rm", self.network], timeout=10)
 
-            # UID 0 is already owned by root in this base image. Startup must
-            # reject the collision before mapping/changing the ftp account.
-            collision = _run([
-                self.docker, "run", "--rm", "--network", "none", "--env", "PUID=0", "--env", f"PGID={gid}",
-                "-v", f"{ROOT / 'assets/ftp/entrypoint.sh'}:/entrypoint.sh:ro",
-                "-v", f"{config}:/etc/vsftpd", IMAGE,
-            ], timeout=20)
-            self.assertNotEqual(collision.returncode, 0, "FTP entrypoint unexpectedly accepted root UID collision")
-            self.assertIn("already belongs to account 'root'", collision.stdout + collision.stderr)
+    def test_entrypoint_reports_root_uid_collision(self) -> None:
+        name = "meowhome-ftp-uid-it-" + uuid.uuid4().hex[:12]
+        created = _run([self.docker, "create", "--pull", "never", "--name", name, "--network", "none",
+                        "--env", "PUID=0", "--env", "PGID=1001", IMAGE])
+        self.assertEqual(created.returncode, 0, self._safe_logs(created.stderr))
+        container = created.stdout.strip()
+        self.assertRegex(container, r"^[0-9a-f]{64}$")
+        self.addCleanup(subprocess.run, [self.docker, "rm", "-f", container],
+                        check=True, capture_output=True, timeout=30)
+        started = _run([self.docker, "start", container])
+        self.assertEqual(started.returncode, 0, self._safe_logs(started.stderr))
+        stopped = _run([self.docker, "wait", container], timeout=20)
+        self.assertEqual(stopped.returncode, 0, self._safe_logs(stopped.stderr))
+        self.assertEqual(stopped.stdout.strip(), "1", "expected FTP entrypoint to reject UID zero")
+        logs = _run([self.docker, "logs", container])
+        self.assertEqual(logs.returncode, 0, self._safe_logs(logs.stderr))
+        self.assertIn("PUID 0 already belongs to account 'root'", logs.stdout + logs.stderr)
 
     @staticmethod
     def _password_hash() -> str:
@@ -300,6 +323,11 @@ open("/test-coord/upload-ready", "w").close()
 import os, time
 while not os.path.exists("/test-coord/delete-now"):
     time.sleep(0.05)
+for name, expected in (("integration-upload.txt", b"edited by Linux"), ("operator-file.txt", b"created by Linux")):
+    received = io.BytesIO()
+    single.retrbinary("RETR " + name, received.write)
+    assert received.getvalue() == expected, name
+single.storbinary("STOR operator-file.txt", io.BytesIO(b"edited by FTP"))
 single.delete("integration-upload.txt")
 single.quit()
 print("single-session-1-complete", flush=True)

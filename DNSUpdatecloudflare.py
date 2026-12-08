@@ -134,7 +134,7 @@ def load_domains_from_env() -> List[Dict[str, Any]]:
 
 def load_proxied_overrides() -> Dict[str, bool]:
     """
-    PROXIED_OVERRIDES="mail.it-phi.de=false,api.example.com=true"
+    PROXIED_OVERRIDES="mail.example.org=false,api.example.com=true"
     """
     out: Dict[str, bool] = {}
     raw = PROXIED_OVERRIDES_RAW
